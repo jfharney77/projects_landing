@@ -2546,6 +2546,9 @@ function App() {
     // README content-search results, keyed by project path: { snippet, match_count }.
     const [readmeMatches, setReadmeMatches] = useState({});
     const searchRef = useRef(null);
+    // Bumped when discrete filter controls change so the card list remounts and re-animates.
+    const [listKey, setListKey] = useState(0);
+    const prevDiscreteFilters = useRef({ repoFilter, techFilter, sortBy, groupMode });
     // Retry keys: incrementing these re-triggers the corresponding fetch effects.
     const [projectsRetryKey, setProjectsRetryKey] = useState(0);
     const [runsRetryKey, setRunsRetryKey] = useState(0);
@@ -2584,6 +2587,22 @@ function App() {
             // Storage may be unavailable — ignore.
         }
     }, [groupMode]);
+
+    // Remount the card list (bumping listKey) when a discrete filter control
+    // changes so cards animate in fresh. Query typing is excluded — incremental
+    // filtering already handles entry animation via React reconciliation.
+    useEffect(() => {
+        const prev = prevDiscreteFilters.current;
+        if (
+            prev.repoFilter !== repoFilter ||
+            prev.techFilter !== techFilter ||
+            prev.sortBy !== sortBy ||
+            prev.groupMode !== groupMode
+        ) {
+            prevDiscreteFilters.current = { repoFilter, techFilter, sortBy, groupMode };
+            setListKey((k) => k + 1);
+        }
+    }, [repoFilter, techFilter, sortBy, groupMode]);
 
     // Load the persisted custom grouping rules once on mount.
     const reloadGroupRules = useCallback(async (signal) => {
@@ -3133,7 +3152,7 @@ function App() {
                             </div>
                         </div>
                     )}
-                    <main className="top-list">
+                    <main className="top-list" key={listKey}>
                         {filteredProjects.length === 0 && (
                             <EmptyFilterState
                                 hasQuery={!!query.trim()}

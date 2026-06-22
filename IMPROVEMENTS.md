@@ -1308,3 +1308,19 @@ This change closes that loop: services launched from the dashboard now show a
   unavailable in this session, so the changes were reviewed by hand. The additions are
   self-contained: one registry, two helpers, one model extension, one endpoint, and an
   additive frontend button — existing run/status behavior is unchanged.
+
+## [Polish] Project card animations — Smooth in/fade transitions on load
+
+Three animation improvements to `frontend/src/App.jsx` + `frontend/src/styles.css`.
+
+### Enhanced `card-in` keyframe
+
+`@keyframes card-in` now combines `translateY(14px) scale(0.97)` → `translateY(0) scale(1)` (previously only translateY). The easing was changed from `ease-out` to `cubic-bezier(0.22, 1, 0.36, 1)` (an "overshoot-free spring") and the duration raised from 0.32 s to 0.38 s. Cards feel like they settle rather than slide.
+
+### Re-animation on discrete filter changes
+
+Changing the sort order, repo filter, stack filter, or group mode now remounts the entire card list (`<main key={listKey}>`), causing all visible cards to cascade in with the staggered `card-in` animation. A `useRef` tracks the previous filter values so the key only increments on actual changes, and query-box typing is excluded — incremental search already handles entry animation through React's reconciler (cards that filter out unmount; cards that filter back in remount and re-animate naturally).
+
+### Group-expand animation
+
+`.group-grid` gains `animation: group-expand 0.22s ease-out both`. `@keyframes group-expand` fades and slides the grid in from -4 px when a collapsed group header is clicked. The inner cards' `card-in` animations then cascade on top of this. Both new animations are suppressed by `prefers-reduced-motion: reduce`.
