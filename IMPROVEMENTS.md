@@ -1600,3 +1600,31 @@ powerful `regex` match type, and wiring custom groups into the export snapshot
   are additive and were verified by hand-tracing each new code path; the backend
   edits are self-contained and the frontend regex/snapshot changes are gated so
   the folder-grouping and existing match types are unchanged.
+
+## [Polish] `git status` dirty indicator — orange dot on cards with uncommitted changes
+
+Shows a small orange dot next to the project name on any card whose git working
+tree has uncommitted changes, making unsaved work immediately visible at a glance.
+
+### What was added
+
+**Backend** (`backend/main.py`)
+
+- `check_git_dirty(project_dir)` (line 1852) — runs `git -C <dir> status --porcelain`
+  with a 5-second timeout. Returns `True` when git is available and the output is
+  non-empty (modified, staged, or untracked files). Returns `False` when the
+  directory has no `.git`, git is not on `PATH`, or the command times out.
+- `git_dirty: bool = False` field on `ProjectSummary` (line 79) — carries the
+  result to the frontend via `/api/projects`.
+- `build_project()` (line 2014) — calls `check_git_dirty()` and passes the value
+  into the model and into `compute_health_score()` (which uses it for the
+  `clean_tree` health signal).
+
+**Frontend** (`frontend/src/App.jsx`, `frontend/src/styles.css`)
+
+- `ProjectCard` (line 1747) — renders `<span className="git-dirty-dot">` inline
+  after the project name when `project.git_dirty` is true, with a tooltip
+  "Uncommitted changes" and matching `aria-label` for accessibility.
+- `.git-dirty-dot` CSS rule — 8 px orange circle (`#f97316`) with a warm glow
+  (`box-shadow: 0 0 5px rgba(249,115,22,0.7)`) that stands out against the dark
+  card background without being distracting.
