@@ -1,5 +1,58 @@
 # Projects Landing — Improvements
 
+## [New capability] Milestone Tracker — dashboard-wide goal roll-up
+
+The per-project goal tracker (`ProjectMilestones`, backed by the
+`/api/milestones*` endpoints) already let you set and check off goals one card
+at a time, but there was no way to see goal progress across the whole portfolio
+— and the server's aggregate `GET /api/milestones/progress` endpoint had no UI
+consumer at all. This change surfaces it as a collapsible dashboard panel.
+
+### New `MilestonesOverview` panel (frontend only)
+
+Added `MilestonesOverview` to `frontend/src/App.jsx`, mounted in the dashboard
+alongside the Freshness Heatmap, Stack Overlap Matrix, and Dependency Graph
+(same `compareHashFor`/`onCompare` wiring). It:
+
+- Issues a single request to `GET /api/milestones/progress` on mount (one call
+  for every tracked project, not one-per-card), with an alive-guard to avoid
+  setting state after unmount and a `↺ Retry` affordance on error.
+- Shows live roll-up pills in the collapsible toggle header even while closed:
+  **N/M done** (green) and **N overdue** (red), or a *no goals yet* hint.
+- Ranks projects by what needs attention: any with overdue goals first, then by
+  soonest upcoming `next_due`, then by lowest completion %, then by name.
+- Renders each project as a row with its name, `done/total` count, an overdue
+  badge, the next due date (red when past), a per-project progress bar (turns
+  red when the project has overdue goals), and a `⚖` Compare jump button reusing
+  the existing pattern.
+- Maps each progress row's `project_path` back to its display name via a
+  `pathToName` memo built from `allLeaves`.
+
+### CSS
+
+New `.milestones-overview*` rules in `frontend/src/styles.css` reuse the shared
+`.heatmap-toggle` / `.heatmap-body` / `.heatmap-pill` panel chrome and the
+existing `.milestones-bar` progress bar, adding a per-row layout, an overdue
+badge, a right-aligned next-due label, and a `.milestones-bar-fill--overdue`
+red variant.
+
+### Backend
+
+No backend changes were needed — the `Milestone` model, CRUD routes, and the
+`/api/milestones/progress` aggregate (plus `backend/test_milestones.py`) already
+existed; this work makes that aggregate visible and actionable.
+
+### Not done / follow-ups
+
+- Verification of the production build (`vite build`) and the backend test suite
+  was blocked by the sandbox's command-approval policy in this session; the
+  change is frontend-only, additive, and follows the existing panel components
+  closely. Run `npm run build` (frontend) and `pytest test_milestones.py`
+  (backend) to confirm.
+- The overview loads once on mount and isn't live-refreshed when goals are
+  edited inside a card; reopening or reloading reflects the latest state. A
+  shared store / refetch-on-focus would close that gap.
+
 ## [Polish] Dependency Graph — edge hover, degree badges, Compare integration
 
 Three polish additions to the existing Dependency Graph panel (frontend only,

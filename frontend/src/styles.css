@@ -687,6 +687,76 @@ h1 {
     font-variant-numeric: tabular-nums;
 }
 
+/* Dashboard-wide milestone roll-up panel (MilestonesOverview) */
+.milestones-overview-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+}
+
+.milestones-overview-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+}
+
+.milestones-overview-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.82rem;
+}
+
+.milestones-overview-name {
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.milestones-overview-count {
+    color: var(--muted);
+    font-size: 0.72rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.milestones-overview-badge {
+    border-radius: 999px;
+    padding: 0.05rem 0.45rem;
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+.milestones-overview-badge--overdue {
+    background: rgba(255, 138, 138, 0.15);
+    color: var(--danger);
+    border: 1px solid rgba(255, 138, 138, 0.3);
+}
+
+.milestones-overview-due {
+    margin-left: auto;
+    font-size: 0.7rem;
+    color: #8fa0d8;
+    white-space: nowrap;
+}
+
+.milestones-overview-due.milestone-due--overdue {
+    color: var(--danger);
+}
+
+.milestones-overview-head .dep-graph-compare-btn {
+    margin-left: 0;
+}
+
+.milestones-bar-fill--overdue {
+    background: var(--danger);
+}
+
 .milestones-list {
     list-style: none;
     margin: 0;

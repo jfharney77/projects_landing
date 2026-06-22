@@ -2141,6 +2141,159 @@ function DependencyGraph({ onCompare }) {
     );
 }
 
+// Dashboard-wide roll-up of per-project goals. Reads the server's aggregate
+// /api/milestones/progress endpoint (one request for all projects) and ranks
+// projects so the ones needing attention — overdue goals, then soonest due —
+// float to the top. Loads on mount so the toggle pill reflects live state.
+function MilestonesOverview({ leaves, onCompare }) {
+    const [open, setOpen] = useState(false);
+    const [rows, setRows] = useState([]);
+    const [loaded, setLoaded] = useState(false);
+    const [error, setError] = useState('');
+    const [retryKey, setRetryKey] = useState(0);
+
+    useEffect(() => {
+        let alive = true;
+        // eslint-disable-next-line no-use-before-define
+        fetch(`${API_BASE}/api/milestones/progress`)
+            .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+            .then((d) => { if (alive) { setRows(Array.isArray(d) ? d : []); setError(''); setLoaded(true); } })
+            .catch((e) => { if (alive) { setError(e.message || 'Failed to load'); setLoaded(true); } });
+        return () => { alive = false; };
+    }, [retryKey]);
+
+    // Map a project's relative path → its display name (fall back to a basename).
+    const pathToName = useMemo(() => {
+        const map = {};
+        for (const l of leaves) map[l.path] = l.name;
+        return map;
+    }, [leaves]);
+
+    const today = todayIso();
+
+    // Rank: projects with overdue goals first, then those with the soonest
+    // upcoming due date, then by lowest completion, then alphabetically.
+    const sorted = useMemo(() => {
+        const farFuture = '9999-99-99';
+        return [...rows].sort((a, b) => {
+            if ((b.overdue > 0) !== (a.overdue > 0)) return b.overdue - a.overdue;
+            const aDue = a.next_due || farFuture;
+            const bDue = b.next_due || farFuture;
+            if (aDue !== bDue) return aDue < bDue ? -1 : 1;
+            const aPct = a.total ? a.done / a.total : 1;
+            const bPct = b.total ? b.done / b.total : 1;
+            if (aPct !== bPct) return aPct - bPct;
+            return (pathToName[a.project_path] || a.project_path)
+                .localeCompare(pathToName[b.project_path] || b.project_path);
+        });
+    }, [rows, pathToName]);
+
+    // Portfolio totals across every tracked project.
+    const totals = useMemo(() => rows.reduce(
+        (acc, r) => ({
+            total: acc.total + r.total,
+            done: acc.done + r.done,
+            overdue: acc.overdue + r.overdue,
+            projects: acc.projects + 1,
+        }),
+        { total: 0, done: 0, overdue: 0, projects: 0 },
+    ), [rows]);
+
+    const hasGoals = totals.total > 0;
+
+    return (
+        <div className="freshness-heatmap milestones-overview">
+            <button
+                className="heatmap-toggle"
+                type="button"
+                onClick={() => setOpen((o) => !o)}
+                aria-expanded={open}
+            >
+                <span className="heatmap-toggle-icon">{open ? '▾' : '▸'}</span>
+                <span className="heatmap-toggle-label">🎯 Milestone Tracker</span>
+                <span className="heatmap-toggle-meta">
+                    {loaded && hasGoals && (
+                        <span className="heatmap-pill heatmap-pill--fresh">
+                            {totals.done}/{totals.total} done
+                        </span>
+                    )}
+                    {loaded && totals.overdue > 0 && (
+                        <span className="heatmap-pill heatmap-pill--stale">
+                            {totals.overdue} overdue
+                        </span>
+                    )}
+                    {loaded && !hasGoals && !error && (
+                        <span className="heatmap-pill dep-graph-pill-none">no goals yet</span>
+                    )}
+                </span>
+            </button>
+            {open && (
+                <div className="heatmap-body milestones-overview-body">
+                    {error && (
+                        <div className="dep-graph-error-state">
+                            <span className="dep-graph-error-icon" aria-hidden="true">⚠</span>
+                            <span className="dep-graph-error-msg">{error}</span>
+                            <button className="action-btn" type="button" onClick={() => setRetryKey((k) => k + 1)}>
+                                ↺ Retry
+                            </button>
+                        </div>
+                    )}
+                    {!error && loaded && !hasGoals && (
+                        <p className="dep-graph-hint">
+                            No goals set yet. Open a project card and use its <strong>🎯 Goals</strong> panel to add one.
+                        </p>
+                    )}
+                    {!error && hasGoals && (
+                        <ul className="milestones-overview-list">
+                            {sorted.map((r) => {
+                                const pct = r.total ? Math.round((r.done / r.total) * 100) : 0;
+                                const name = pathToName[r.project_path] || r.project_path;
+                                const isOverdue = r.overdue > 0;
+                                const dueOverdue = r.next_due && r.next_due < today;
+                                return (
+                                    <li key={r.project_path} className="milestones-overview-row">
+                                        <div className="milestones-overview-head">
+                                            <span className="milestones-overview-name" title={r.project_path}>{name}</span>
+                                            <span className="milestones-overview-count">{r.done}/{r.total}</span>
+                                            {isOverdue && (
+                                                <span className="milestones-overview-badge milestones-overview-badge--overdue">
+                                                    {r.overdue} overdue
+                                                </span>
+                                            )}
+                                            {r.next_due && (
+                                                <span className={`milestones-overview-due${dueOverdue ? ' milestone-due--overdue' : ''}`}>
+                                                    next {formatDueDate(r.next_due)}
+                                                </span>
+                                            )}
+                                            {onCompare && (
+                                                <button
+                                                    className="dep-graph-compare-btn"
+                                                    type="button"
+                                                    title={`Compare ${name} with another project`}
+                                                    onClick={() => onCompare(r.project_path)}
+                                                >⚖</button>
+                                            )}
+                                        </div>
+                                        <div className="milestones-progress" aria-label={`${r.done} of ${r.total} goals complete`}>
+                                            <div className="milestones-bar">
+                                                <span
+                                                    className={`milestones-bar-fill${isOverdue ? ' milestones-bar-fill--overdue' : ''}`}
+                                                    style={{ width: `${pct}%` }}
+                                                />
+                                            </div>
+                                            <span className="milestones-progress-label">{pct}%</span>
+                                        </div>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 
 const REPO_FILTERS = [
@@ -3115,6 +3268,10 @@ function App() {
                         onCompare={(path) => { window.location.hash = compareHashFor(path); }}
                     />
                     <DependencyGraph onCompare={(path) => { window.location.hash = compareHashFor(path); }} />
+                    <MilestonesOverview
+                        leaves={allLeaves}
+                        onCompare={(path) => { window.location.hash = compareHashFor(path); }}
+                    />
                     <SearchBar
                         query={query}
                         onQuery={setQuery}
