@@ -245,21 +245,46 @@ function FreshnessHeatmap({ leaves }) {
 // ── Stack overlap matrix ─────────────────────────────────────────────────────
 function StackOverlapMatrix({ leaves, onCompare }) {
     const [open, setOpen] = useState(false);
+    const [view, setView] = useState('tag'); // 'tag' | 'project'
 
-    const { tagMap, uniqueCount } = useMemo(() => {
-        const map = new Map();
+    const { tagMap, projectMap, uniqueCount } = useMemo(() => {
+        const tMap = new Map();
         for (const p of leaves) {
             for (const tag of (p.tech_tags || [])) {
-                if (!map.has(tag)) map.set(tag, []);
-                map.get(tag).push(p);
+                if (!tMap.has(tag)) tMap.set(tag, []);
+                tMap.get(tag).push(p);
             }
         }
-        const entries = [...map.entries()]
+        const entries = [...tMap.entries()]
             .filter(([, projects]) => projects.length >= 2)
             .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+
         const seen = new Set();
         for (const [, ps] of entries) for (const p of ps) seen.add(p.path);
-        return { tagMap: entries, uniqueCount: seen.size };
+
+        // Build project → sibling counts from the shared-tag entries.
+        const pMeta = new Map(); // path → { project, siblings: Map<path, count> }
+        for (const [, projects] of entries) {
+            for (const p of projects) {
+                if (!pMeta.has(p.path)) pMeta.set(p.path, { project: p, siblings: new Map() });
+                for (const sib of projects) {
+                    if (sib.path === p.path) continue;
+                    const entry = pMeta.get(p.path);
+                    entry.siblings.set(sib.path, (entry.siblings.get(sib.path) || 0) + 1);
+                }
+            }
+        }
+        const projectRows = [...pMeta.values()]
+            .map(({ project, siblings }) => ({
+                project,
+                siblings: [...siblings.entries()]
+                    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                    .map(([path, count]) => ({ path, project: pMeta.get(path)?.project, count }))
+                    .filter(({ project: sib }) => sib != null),
+            }))
+            .sort((a, b) => b.siblings.length - a.siblings.length || a.project.name.localeCompare(b.project.name));
+
+        return { tagMap: entries, projectMap: projectRows, uniqueCount: seen.size };
     }, [leaves]);
 
     if (tagMap.length === 0) return null;
@@ -285,32 +310,89 @@ function StackOverlapMatrix({ leaves, onCompare }) {
             </button>
             {open && (
                 <div className="heatmap-body stack-matrix-body">
-                    <p className="stack-matrix-hint">
-                        Tags used by 2+ projects. Click a project to open it in the compare view.
-                    </p>
-                    <div className="stack-matrix-rows">
-                        {tagMap.map(([tag, projects]) => (
-                            <div key={tag} className="stack-matrix-row">
-                                <div className="stack-matrix-tag-col">
-                                    <span className="tech-tag">{tag}</span>
-                                    <span className="stack-matrix-count">{projects.length}</span>
-                                </div>
-                                <div className="stack-matrix-projects">
-                                    {projects.map((p) => (
-                                        <button
-                                            key={p.path}
-                                            className="stack-matrix-project"
-                                            type="button"
-                                            onClick={() => onCompare(p.path)}
-                                            title={`Compare ${p.name}`}
-                                        >
-                                            {p.name}
-                                        </button>
-                                    ))}
-                                </div>
-                            </div>
-                        ))}
+                    <div className="heatmap-view-tabs" role="tablist" aria-label="Stack matrix view">
+                        <button
+                            className={`heatmap-tab${view === 'tag' ? ' heatmap-tab--active' : ''}`}
+                            role="tab"
+                            aria-selected={view === 'tag'}
+                            onClick={() => setView('tag')}
+                            type="button"
+                        >By Tag</button>
+                        <button
+                            className={`heatmap-tab${view === 'project' ? ' heatmap-tab--active' : ''}`}
+                            role="tab"
+                            aria-selected={view === 'project'}
+                            onClick={() => setView('project')}
+                            type="button"
+                        >By Project</button>
                     </div>
+                    {view === 'tag' ? (
+                        <>
+                            <p className="stack-matrix-hint">
+                                Tags used by 2+ projects. Click a project to open it in the compare view.
+                            </p>
+                            <div className="stack-matrix-rows">
+                                {tagMap.map(([tag, projects]) => (
+                                    <div key={tag} className="stack-matrix-row">
+                                        <div className="stack-matrix-tag-col">
+                                            <span className="tech-tag">{tag}</span>
+                                            <span className="stack-matrix-count">{projects.length}</span>
+                                        </div>
+                                        <div className="stack-matrix-projects">
+                                            {projects.map((p) => (
+                                                <button
+                                                    key={p.path}
+                                                    className="stack-matrix-project"
+                                                    type="button"
+                                                    onClick={() => onCompare(p.path)}
+                                                    title={`Compare ${p.name}`}
+                                                >
+                                                    {p.name}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </>
+                    ) : (
+                        <>
+                            <p className="stack-matrix-hint">
+                                Projects ranked by tech siblings. Badge = shared tags. Click any name to compare.
+                            </p>
+                            <div className="stack-matrix-rows">
+                                {projectMap.map(({ project, siblings }) => (
+                                    <div key={project.path} className="stack-matrix-row">
+                                        <div className="stack-matrix-tag-col">
+                                            <button
+                                                className="stack-matrix-project stack-matrix-project--focal"
+                                                type="button"
+                                                onClick={() => onCompare(project.path)}
+                                                title={`Compare ${project.name}`}
+                                            >
+                                                {project.name}
+                                            </button>
+                                            <span className="stack-matrix-count">{siblings.length}</span>
+                                        </div>
+                                        <div className="stack-matrix-projects">
+                                            {siblings.map(({ path, project: sib, count }) => (
+                                                <button
+                                                    key={path}
+                                                    className="stack-matrix-project"
+                                                    type="button"
+                                                    onClick={() => onCompare(path)}
+                                                    title={`${count} shared tag${count !== 1 ? 's' : ''} — compare ${sib.name}`}
+                                                >
+                                                    {sib.name}
+                                                    <span className="stack-matrix-shared-badge">{count}</span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </>
+                    )}
                 </div>
             )}
         </div>

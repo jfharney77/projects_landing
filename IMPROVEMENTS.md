@@ -800,7 +800,26 @@ anything left over is shown under **Ungrouped**.
   frontend changes don't alter existing routes, fetches, or the folder-grouping
   path (custom rendering is gated behind `groupMode === 'custom'`).
 
-## [Polish] Stack Overlap Matrix
+## [Polish] Stack Overlap Matrix — "By Project" tab
+
+Added a **By Project** view tab to the existing Stack Overlap Matrix panel, so the matrix can be explored from either angle: by shared tag or by project similarity.
+
+### What's new
+
+The panel now has two tabs — **By Tag** (the original view) and **By Project** (new):
+
+**By Tag** (unchanged): each row = a tech tag used by 2+ projects, with a count badge and clickable project pills linking to the compare view.
+
+**By Project**: each row = a project in the shared-stack set, ranked by the number of tech siblings (most-connected first). The left column shows the focal project name (teal pill, same "click to compare" behaviour). The right column lists every sibling project with a small numeric badge showing how many tags they share — so at a glance you can see "stock-agents shares 2 tags with slides2video, 1 with triptris".
+
+### Implementation (frontend only)
+
+- `StackOverlapMatrix` gained a `view` state (`'tag' | 'project'`) and the tab bar reuses the existing `.heatmap-view-tabs` / `.heatmap-tab` CSS from `FreshnessHeatmap`.
+- The `useMemo` was extended to build `projectMap` from the already-computed shared-tag entries: a single pass over each (tag → projects) entry accumulates `siblings: Map<path, sharedCount>` per project, then the result is sorted descending by sibling count.
+- New CSS: `.stack-matrix-project--focal` (teal tint for the left-column focal project), `.stack-matrix-shared-badge` (inline numeric badge inside sibling pills showing the shared-tag count).
+- No backend changes, no new API calls — all data is derived from `tech_tags` already on `allLeaves`.
+
+## [Polish] Stack Overlap Matrix (original)
 
 A collapsible panel between the Freshness Heatmap and the search bar that shows
 which projects share the same languages or frameworks at a glance.
