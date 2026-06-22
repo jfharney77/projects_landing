@@ -484,16 +484,27 @@ function snapshotLeaf(project, group, healthMap, notes) {
     };
 }
 
-function buildSnapshot({ filteredProjects, stats, filters, healthMap }) {
+// `groups`, when provided, is the custom rule-defined grouping (an array of
+// { name, children }); the snapshot then buckets by those groups instead of by
+// top-level folder so an exported report mirrors what's on screen in Custom mode.
+function buildSnapshot({ filteredProjects, stats, filters, healthMap, groups }) {
     const notes = loadStoredNotes();
     const leaves = [];
-    for (const project of filteredProjects) {
-        if (project.children && project.children.length > 0) {
-            for (const child of project.children) {
-                leaves.push(snapshotLeaf(child, project.name, healthMap, notes));
+    if (groups && groups.length > 0) {
+        for (const group of groups) {
+            for (const child of group.children) {
+                leaves.push(snapshotLeaf(child, group.name, healthMap, notes));
             }
-        } else {
-            leaves.push(snapshotLeaf(project, null, healthMap, notes));
+        }
+    } else {
+        for (const project of filteredProjects) {
+            if (project.children && project.children.length > 0) {
+                for (const child of project.children) {
+                    leaves.push(snapshotLeaf(child, project.name, healthMap, notes));
+                }
+            } else {
+                leaves.push(snapshotLeaf(project, null, healthMap, notes));
+            }
         }
     }
     return {
@@ -1760,6 +1771,7 @@ const MATCH_TYPE_OPTIONS = [
     { value: 'tag', label: 'Tech tag', placeholder: 'e.g. React' },
     { value: 'name', label: 'Name contains', placeholder: 'e.g. agent' },
     { value: 'path', label: 'Path is / under', placeholder: 'e.g. mockups' },
+    { value: 'regex', label: 'Name matches regex', placeholder: 'e.g. ^(api|svc)-' },
 ];
 
 function matchTypeLabel(type) {
@@ -1780,7 +1792,28 @@ function leafMatchesRule(leaf, rule) {
         const path = (leaf.path || '').toLowerCase();
         return path === value || path.startsWith(`${value}/`);
     }
+    if (rule.match_type === 'regex') {
+        const re = compileRuleRegex(rule.value);
+        return re ? re.test(leaf.name) : false;
+    }
     return false;
+}
+
+// Compile a rule's regex once and memoize it; an invalid pattern compiles to
+// null (and so matches nothing) rather than throwing during render. Patterns are
+// case-insensitive to match the substring/tag comparisons elsewhere.
+const _ruleRegexCache = new Map();
+function compileRuleRegex(pattern) {
+    const raw = pattern || '';
+    if (_ruleRegexCache.has(raw)) return _ruleRegexCache.get(raw);
+    let re = null;
+    try {
+        re = new RegExp(raw, 'i');
+    } catch {
+        re = null;
+    }
+    _ruleRegexCache.set(raw, re);
+    return re;
 }
 
 // Bucket leaves into rule-defined groups (priority order), with an "Ungrouped"
@@ -3516,6 +3549,7 @@ function App() {
                         stats,
                         filters: { query, repoFilter, techFilter, sortBy },
                         healthMap,
+                        groups: useCustomGrouping ? customGroups : null,
                     })}
                     onClose={() => setExportOpen(false)}
                 />

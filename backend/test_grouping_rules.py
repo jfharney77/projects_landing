@@ -73,6 +73,28 @@ def test_validation():
         "missing-id", UpdateGroupingRuleRequest(name="z")))
 
 
+def test_regex_match_type():
+    use_temp_store()
+    # A valid regex rule is accepted and round-trips.
+    ok = create_grouping_rule(
+        CreateGroupingRuleRequest(name="Services", match_type="regex", value="^(api|svc)-"))
+    assert ok.match_type == "regex" and ok.value == "^(api|svc)-"
+
+    # An uncompilable pattern is rejected at create time...
+    expect_http(400, lambda: create_grouping_rule(
+        CreateGroupingRuleRequest(name="bad", match_type="regex", value="(unclosed")))
+
+    # ...and on a value-only edit of an existing regex rule...
+    expect_http(400, lambda: update_grouping_rule(
+        ok.id, UpdateGroupingRuleRequest(value="[")))
+
+    # ...and when switching an existing rule's type to regex with a bad value.
+    name_rule = create_grouping_rule(
+        CreateGroupingRuleRequest(name="N", match_type="name", value="(unclosed"))
+    expect_http(400, lambda: update_grouping_rule(
+        name_rule.id, UpdateGroupingRuleRequest(match_type="regex")))
+
+
 def test_ordering_and_reorder():
     use_temp_store()
     a = create_grouping_rule(CreateGroupingRuleRequest(name="A", match_type="name", value="a"))

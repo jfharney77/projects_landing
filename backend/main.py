@@ -1657,21 +1657,22 @@ def delete_milestone(milestone_id: str) -> dict[str, str]:
 # By default the dashboard groups projects only by their top-level folder. These
 # rules let a user define their own buckets (e.g. "AI Agents", "Web Apps") that
 # cut across folders. Each rule matches leaf projects by tech tag, name substring,
-# or path, and rules are applied in priority order (lowest `order` wins) so a
+# path, or a regular expression on the name, and rules are applied in priority
+# order (lowest `order` wins) so a
 # project lands in the first rule it matches. The grouping itself is applied in
 # the frontend (it already holds every leaf project); the backend just persists
 # the ruleset so it's shared across browsers, like milestones.
 GROUPING_RULES_FILE = Path(__file__).resolve().parent / "grouping_rules.json"
 GROUP_NAME_MAX = 80
 GROUP_VALUE_MAX = 200
-GROUPING_MATCH_TYPES = {"tag", "name", "path"}
+GROUPING_MATCH_TYPES = {"tag", "name", "path", "regex"}
 
 
 class GroupingRule(BaseModel):
     id: str
     name: str                  # the group label matched projects are bucketed under
-    match_type: str            # 'tag' | 'name' | 'path'
-    value: str                 # criterion: tag name, name substring, or path
+    match_type: str            # 'tag' | 'name' | 'path' | 'regex'
+    value: str                 # criterion: tag name, name substring, path, or regex on name
     enabled: bool = True
     order: int = 0             # priority; lower numbers are evaluated first
 
@@ -1748,11 +1749,17 @@ def _clean_group_name(name: str) -> str:
     return name[:GROUP_NAME_MAX].rstrip()
 
 
-def _clean_group_value(value: str) -> str:
+def _clean_group_value(value: str, match_type: str | None = None) -> str:
     value = (value or "").strip()
     if not value:
         raise HTTPException(status_code=400, detail="Match value cannot be empty.")
-    return value[:GROUP_VALUE_MAX].rstrip()
+    value = value[:GROUP_VALUE_MAX].rstrip()
+    if match_type == "regex":
+        try:
+            re.compile(value)
+        except re.error as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid regular expression: {exc}")
+    return value
 
 
 def _sorted_rules(rules: list[dict]) -> list[dict]:
@@ -1771,11 +1778,12 @@ def create_grouping_rule(req: CreateGroupingRuleRequest) -> GroupingRule:
     """Add a custom grouping rule; it's appended at the lowest priority."""
     rules = load_grouping_rules()
     next_order = (max((r.get("order", 0) for r in rules), default=-1) + 1)
+    match_type = _validate_match_type(req.match_type)
     rule = GroupingRule(
         id=uuid.uuid4().hex,
         name=_clean_group_name(req.name),
-        match_type=_validate_match_type(req.match_type),
-        value=_clean_group_value(req.value),
+        match_type=match_type,
+        value=_clean_group_value(req.value, match_type),
         enabled=bool(req.enabled),
         order=next_order,
     )
@@ -1795,8 +1803,14 @@ def update_grouping_rule(rule_id: str, req: UpdateGroupingRuleRequest) -> Groupi
             r["name"] = _clean_group_name(req.name)
         if req.match_type is not None:
             r["match_type"] = _validate_match_type(req.match_type)
+        # Validate value against the rule's effective match_type (post-patch), so a
+        # value-only edit on a regex rule (or a switch to regex) is still checked.
         if req.value is not None:
-            r["value"] = _clean_group_value(req.value)
+            r["value"] = _clean_group_value(req.value, r.get("match_type"))
+        elif req.match_type is not None and r.get("match_type") == "regex":
+            # Switched to regex without a new value — the existing value must still
+            # be a compilable pattern.
+            r["value"] = _clean_group_value(r.get("value", ""), "regex")
         if req.enabled is not None:
             r["enabled"] = bool(req.enabled)
         if req.order is not None:

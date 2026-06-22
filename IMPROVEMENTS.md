@@ -1469,3 +1469,55 @@ case, so the old behaviour quietly returned nothing useful.
 - Could not execute the test suite or a frontend build in this environment —
   command execution is blocked by the sandbox. Changes are additive and were
   verified by tracing each test case against the new code paths.
+
+## [New capability] Custom grouping rules — regex matching + snapshot export
+
+The custom grouping feature (server-persisted `GroupingRule`s applied client-side
+in **Custom** group mode) already shipped with `tag` / `name` / `path` matching.
+This change picks up the two follow-ups that section explicitly left open: a more
+powerful `regex` match type, and wiring custom groups into the export snapshot
+(it had still grouped exclusively by top-level folder).
+
+### Regex match type (backend + frontend)
+
+- `backend/main.py`: added `"regex"` to `GROUPING_MATCH_TYPES`. `_clean_group_value`
+  now takes the effective `match_type` and, for regex rules, `re.compile`s the
+  pattern — an uncompilable pattern is rejected with a `400` (and a readable
+  message) at create time, on a value-only edit of an existing regex rule, and
+  when switching a rule's type to regex. The create/update handlers were adjusted
+  to resolve the effective match_type before validating the value.
+- `frontend/src/App.jsx`: added a **"Name matches regex"** option to
+  `MATCH_TYPE_OPTIONS`, and a `regex` branch in `leafMatchesRule` that tests the
+  pattern against the project **name**. A small memoized `compileRuleRegex` helper
+  compiles each pattern once (case-insensitive, like the other comparisons) and
+  returns `null` for an invalid pattern so a half-typed regex never throws during
+  render — it simply matches nothing until valid.
+
+### Export snapshot honors custom grouping (frontend)
+
+- `buildSnapshot` now accepts an optional `groups` array (the rule-defined
+  `{ name, children }` buckets). When present it buckets the snapshot's leaves by
+  those groups — including the **Ungrouped** catch-all — instead of by folder, so
+  a report exported in Custom mode mirrors what's on screen. The call site passes
+  `useCustomGrouping ? customGroups : null`, so folder mode is byte-for-byte
+  unchanged. The existing Markdown group-heading logic needed no changes.
+
+### Tests
+
+- `backend/test_grouping_rules.py`: new `test_regex_match_type` covers a valid
+  regex round-trip plus the three rejection paths (bad pattern on create, on a
+  value-only edit, and on a type switch to regex). The existing tag/name/path
+  tests are untouched and unaffected.
+
+### Notes / remaining work
+
+- Regex matches against the project **name** only (the most common case and what
+  keeps the UI label honest). Matching against path/tags via regex could be a
+  later extension of the same branch.
+- Compound (AND/OR) rules are still not supported — each project still lands in
+  the first single-criterion rule it matches.
+- Command execution (running `test_grouping_rules.py` or `npm run build`) is
+  blocked by this environment's approval policy, so neither was run here. Changes
+  are additive and were verified by hand-tracing each new code path; the backend
+  edits are self-contained and the frontend regex/snapshot changes are gated so
+  the folder-grouping and existing match types are unchanged.
