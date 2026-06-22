@@ -4,6 +4,7 @@ const SORT_OPTIONS = [
     { value: 'recent', label: 'Newest' },
     { value: 'oldest', label: 'Oldest' },
     { value: 'name', label: 'Name A-Z' },
+    { value: 'health', label: 'Health' },
 ];
 
 // ── Freshness heatmap ────────────────────────────────────────────────────────
@@ -471,6 +472,7 @@ const BLOAT_BYTES = 250 * 1024 * 1024;  // 250 MB → flagged bloated
 
 function leafSortValue(project, sortBy) {
     if (sortBy === 'name') return project.name.toLowerCase();
+    if (sortBy === 'health') return Number(project.health_score || 0);
     return Number(project.last_modified_epoch || 0);
 }
 
@@ -479,6 +481,11 @@ function groupSortValue(project, sortBy) {
         return leafSortValue(project, sortBy);
     }
     if (sortBy === 'name') return project.name.toLowerCase();
+    if (sortBy === 'health') {
+        // Rank a group by its healthiest member, mirroring how 'recent' uses the
+        // most recent child below.
+        return Math.max(...project.children.map((child) => Number(child.health_score || 0)));
+    }
     const timestamps = project.children.map((child) => Number(child.last_modified_epoch || 0));
     return sortBy === 'oldest' ? Math.min(...timestamps) : Math.max(...timestamps);
 }

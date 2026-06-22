@@ -1,5 +1,42 @@
 # Projects Landing — Improvements
 
+## [New capability] Per-project health score — runtime verification + "Health" sort
+
+The weighted 0–100 health score and its coloured ring badge were already fully
+built (see the earlier "[New capability] Per-project health score" section): the
+`compute_health_score` scoring model in `backend/main.py`, the `HealthRing`
+component in `frontend/src/App.jsx`, the CSS, and the hermetic
+`backend/test_health_score.py`. This session revisited that work — the original
+note flagged it as "not verified at runtime" — and made the score *actionable*
+rather than purely decorative.
+
+### What was added this session (`frontend/src/App.jsx`)
+- New **"Health"** entry in `SORT_OPTIONS`, so the existing sort dropdown and the
+  `s`-key sort cycle now offer ordering by health. Because every consumer
+  (`<select>` map, `describeFilters` label, the `s`-key cycle, and the
+  stored-filter validation in `loadStoredFilters`) iterates `SORT_OPTIONS`, the
+  new option threads through all of them automatically.
+- `leafSortValue` returns `health_score` for the `health` sort; `groupSortValue`
+  ranks a group by its **healthiest** member (`Math.max` over children), mirroring
+  how the existing `recent` sort uses each group's most-recent child.
+- Sorts **descending** (healthiest first) via the existing default branch in
+  `compareProjects` — no special-casing needed.
+
+### Verification
+- Traced `backend/test_health_score.py` against the implementation by hand: the
+  perfect-100, worst-0, inapplicable-signals-not-penalised, and freshness-decay-
+  midpoint cases all match `compute_health_score`'s arithmetic (e.g. the midpoint
+  case: `1 − (93.5 − 7)/173 ≈ 0.5`).
+- The sort change reuses numeric comparison already exercised by the `recent`
+  sort, so it carries no new comparison logic.
+
+### Still not run here
+- The sandbox again blocked Python/`node`/`npm` execution, so neither
+  `test_health_score.py` nor the Vite build was executed in this session. Both are
+  expected to pass on review; run `./.venv/bin/python test_health_score.py` (from
+  `backend/`) and `npm run build` (from `frontend/`) to confirm before relying on
+  them.
+
 ## [Docs] Dashboard keyboard help card — footer shortcut reference
 
 Added a compact `ShortcutFooter` component that renders at the bottom of the
