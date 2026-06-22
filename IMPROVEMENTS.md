@@ -1,5 +1,65 @@
 # Projects Landing — Improvements
 
+## [Docs] Dashboard keyboard help card — footer shortcut reference
+
+Added a compact `ShortcutFooter` component that renders at the bottom of the
+main dashboard page as a persistent, glanceable keyboard shortcut reference.
+
+### What was added (`frontend/src/App.jsx`, `frontend/src/styles.css`)
+
+**`SHORTCUTS` constant** (line 518) — a single source-of-truth array of all
+keyboard shortcuts (key display label + description). Both the footer and the
+full help overlay pull from this array, so the two are always in sync.
+
+**`ShortcutFooter` component** (line 769) — a `<footer>` bar that:
+- Shows "Keyboard shortcuts" as a label, separated from the list by a right border.
+- Renders each shortcut as a `<kbd>` pill + plain-text description in an inline
+  list that wraps gracefully to multiple rows on narrow screens.
+- Includes a "? full help" button (right-aligned) that opens the existing
+  `ShortcutPalette` overlay for the full, scannable modal view.
+- Uses `aria-label` on the `<ul>` and semantic `<kbd>` elements for
+  screen-reader accessibility.
+
+**`ShortcutPalette` component** (line 797) — the full modal overlay triggered
+by the "? full help" button or the `?` key. Closes on `Esc` or backdrop click.
+
+**CSS** — the `.shortcut-footer*` block in `styles.css` (line 2366):
+- Dark translucent background (`rgba(12,16,31,0.55)`) matching the other panel
+  chrome (heatmap, stack matrix, dep graph).
+- `<kbd>` chips styled with `var(--bg-soft)` background and a thicker bottom
+  border (2 px) to suggest a physical key cap.
+- Responsive: on screens narrower than 640 px the label drops to its own full-
+  width row (with a bottom rule instead of a right border) and the "full help"
+  button de-indents to the left.
+
+**Wiring** — `<ShortcutFooter>` is rendered unconditionally at the bottom of the
+root `App` component's JSX (below the modals/overlays, line 3626), so it appears
+on every route/view that shares the page shell.
+
+### Shortcuts surfaced
+
+| Key | Action |
+|-----|--------|
+| `?` | Toggle the shortcut help overlay |
+| `/` | Focus the search box |
+| `s` | Cycle sort order |
+| `a` | Open the activity feed |
+| `c` | Open project comparison |
+| `e` | Export a dashboard snapshot |
+| `o` | Open the top project (app / repo / README) |
+| `r` | Reset search, filters, and sort |
+| `Esc` | Close help / blur the search box |
+
+### Notes / remaining work
+
+- The dist build in `frontend/dist/` is stale (from before this session). Run
+  `npm run build` in `frontend/` to produce an updated bundle for production
+  serving.
+- If more shortcuts are added in the future, only `SHORTCUTS` needs updating —
+  both the footer and the palette reflect the change automatically.
+
+
+
 ## [New capability] Milestone Tracker — dashboard-wide goal roll-up
 
 The per-project goal tracker (`ProjectMilestones`, backed by the
