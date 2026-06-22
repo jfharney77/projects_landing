@@ -1944,18 +1944,20 @@ function DependencyGraph() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [selected, setSelected] = useState(null);
+    const [retryKey, setRetryKey] = useState(0);
 
     useEffect(() => {
-        if (!open || data !== null) return;
+        if (!open) return;
         setLoading(true);
         setError('');
+        setData(null);
         // API_BASE is a module-level const initialised before this runs.
         // eslint-disable-next-line no-use-before-define
         fetch(`${API_BASE}/api/dep-graph`)
             .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
             .then((d) => { setData(d); setLoading(false); })
             .catch((e) => { setError(e.message || 'Failed to load'); setLoading(false); });
-    }, [open, data]);
+    }, [open, retryKey]);
 
     const edgeCount = data?.edges?.length ?? 0;
 
@@ -1988,7 +1990,19 @@ function DependencyGraph() {
             {open && (
                 <div className="heatmap-body dep-graph-body">
                     {loading && <p className="dep-graph-status">Scanning projects…</p>}
-                    {error && <p className="dep-graph-status dep-graph-status--error">⚠ {error}</p>}
+                    {error && (
+                        <div className="dep-graph-error-state">
+                            <span className="dep-graph-error-icon" aria-hidden="true">⚠</span>
+                            <span className="dep-graph-error-msg">{error}</span>
+                            <button
+                                className="action-btn"
+                                type="button"
+                                onClick={() => setRetryKey((k) => k + 1)}
+                            >
+                                ↺ Retry
+                            </button>
+                        </div>
+                    )}
                     {data && edgeCount === 0 && !loading && (
                         <div className="dep-graph-empty">
                             <p>No cross-project references detected in source files.</p>
@@ -2312,6 +2326,11 @@ function ComparePage({ leaves, preselect, onBack }) {
                     <p className="empty-state-body">
                         Select Project A and B from the dropdowns to see them compared side by side.
                     </p>
+                    <div className="empty-state-actions">
+                        <button className="action-btn" type="button" onClick={onBack}>
+                            ← Back to Projects
+                        </button>
+                    </div>
                 </div>
             )}
 
@@ -3020,11 +3039,22 @@ function App() {
                         searchRef={searchRef}
                     />
                     {groupMode === 'custom' && groupRules.length === 0 && (
-                        <p className="group-hint">
-                            No grouping rules defined yet — showing the folder view. Click
-                            {' '}<button className="link-btn" type="button" onClick={() => setGroupRulesOpen(true)}>⚙ Groups</button>{' '}
-                            to create custom groups.
-                        </p>
+                        <div className="empty-state empty-state--hint">
+                            <span className="empty-state-icon" aria-hidden="true">⚙</span>
+                            <h3 className="empty-state-heading">No grouping rules yet</h3>
+                            <p className="empty-state-body">
+                                Showing the folder view. Define rules to bucket projects by tech tag, name, or path.
+                            </p>
+                            <div className="empty-state-actions">
+                                <button
+                                    className="action-btn action-btn--run"
+                                    type="button"
+                                    onClick={() => setGroupRulesOpen(true)}
+                                >
+                                    ⚙ Create your first rule
+                                </button>
+                            </div>
+                        </div>
                     )}
                     <main className="top-list">
                         {filteredProjects.length === 0 && (

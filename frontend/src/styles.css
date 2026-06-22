@@ -1796,6 +1796,24 @@ h1 {
     color: var(--danger);
 }
 
+.dep-graph-error-state {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.5rem 0.25rem;
+    font-size: 0.82rem;
+}
+
+.dep-graph-error-icon {
+    color: var(--danger);
+    flex-shrink: 0;
+}
+
+.dep-graph-error-msg {
+    color: var(--danger);
+    flex: 1;
+}
+
 .dep-graph-empty {
     font-size: 0.82rem;
     color: var(--muted);
@@ -2201,6 +2219,14 @@ h1 {
 
 .empty-state--error {
     color: var(--fg);
+}
+
+.empty-state--hint {
+    padding: 1.5rem 1rem;
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 10px;
+    margin: 0.5rem 0;
 }
 
 .empty-state-icon {

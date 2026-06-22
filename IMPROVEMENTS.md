@@ -1121,3 +1121,52 @@ feels continuous rather than a cut.
 - Purely CSS — no changes to component logic, API calls, or existing JS behaviour.
 - Could not run `npm run build` here (interactive approval required); changes
   were reviewed by hand and are additive — no existing rules were removed.
+
+## [UX] Improved empty/error states — pass 2 (contextual actions for late-added states)
+
+The core `ErrorState` / `EmptyFilterState` infrastructure and CSS from the earlier
+pass was already in place. This pass closes three remaining text-only states that were
+added or left behind by features committed after that initial improvement.
+
+### What changed
+
+**Frontend only** (`frontend/src/App.jsx`, `frontend/src/styles.css`).
+
+#### DependencyGraph error state
+
+The Dependency Graph panel (added after the original empty-state pass) showed a bare
+`<p class="dep-graph-status dep-graph-status--error">` with no recovery path.
+
+- Replaced with an inline `.dep-graph-error-state` row: ⚠ icon, error message, and an
+  **↺ Retry** button.
+- Added a `retryKey` state to `DependencyGraph`; the fetch `useEffect` depends on it so
+  clicking Retry re-triggers the scan without closing and reopening the panel.
+- The `useEffect` now resets `data` to `null` on each fetch attempt so a previous
+  result doesn't linger while a retry is in flight.
+- New CSS: `.dep-graph-error-state`, `.dep-graph-error-icon`, `.dep-graph-error-msg`.
+
+#### Compare page empty state
+
+When neither project was selected, the `⚖` empty-state card had an icon and text but
+no action. Added a **← Back to Projects** button inside `.empty-state-actions` so
+users who land here accidentally have a one-click escape.
+
+#### Custom grouping "no rules" hint
+
+The inline `<p class="group-hint">` paragraph (with a text-style `link-btn`) was
+replaced with a proper `.empty-state.empty-state--hint` card:
+
+- Gear icon, "No grouping rules yet" heading, body copy.
+- A primary **⚙ Create your first rule** button (`action-btn--run`) that opens the
+  Groups modal directly.
+- New `.empty-state--hint` CSS variant: same flex-column layout as `.empty-state` but
+  with a card background, border, and reduced padding so it fits naturally inline in
+  the project list.
+
+### Scope / notes
+
+- No backend changes, no new dependencies.
+- All three fixes are purely additive; no existing routes, fetches, or components were
+  altered beyond the three targeted call-sites.
+- Could not run `npm run build` here (interactive approval required); changes were
+  reviewed by hand.
