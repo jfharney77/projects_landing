@@ -101,6 +101,41 @@ def test_multiple_matches_counted():
     assert str(Path("mockups") / "pricing") in by_path
 
 
+def test_multi_term_and_across_lines():
+    # alpha's README mentions Redis and PostgreSQL on *different* lines; an
+    # AND query over both terms must still surface it.
+    make_workspace()
+    results = search_readmes(q="redis postgresql", limit=50)
+    paths = {m.path for m in results}
+    assert "alpha" in paths
+    # beta has neither term -> excluded; mockups/landing has redis but not
+    # postgresql, so the AND query must drop it.
+    assert "beta" not in paths
+    assert str(Path("mockups") / "landing") not in paths
+
+
+def test_multi_term_requires_all_terms():
+    make_workspace()
+    # "redis" alone matches alpha + mockups/landing, but pairing it with a term
+    # that appears nowhere should yield no matches at all.
+    assert search_readmes(q="redis nonexistentterm", limit=50) == []
+
+
+def test_multi_term_snippet_prefers_densest_line():
+    root = make_workspace()
+    # A single line carries both terms -> it should win the snippet over lines
+    # that only carry one.
+    (root / "alpha" / "README.md").write_text(
+        "# Alpha\n\nUses Redis for caching.\n"
+        "This service combines redis and postgresql in one line.\n",
+        encoding="utf-8",
+    )
+    match = search_readme_content(root / "alpha", "redis postgresql")
+    assert match is not None
+    assert "redis" in match.snippet.lower()
+    assert "postgresql" in match.snippet.lower()
+
+
 def test_helper_on_missing_readme():
     root = make_workspace()
     assert search_readme_content(root / "gamma", "anything") is None

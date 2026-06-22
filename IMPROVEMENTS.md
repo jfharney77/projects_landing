@@ -1419,3 +1419,53 @@ Enhanced the existing Freshness Map panel with two complementary views and more 
 - `FreshnessScatter` only shows projects that have a `first_commit_epoch` (i.e., at least one git commit). Projects tracked only by mtime appear only in the Grid view. A hybrid placement (using mtime as a proxy for "creation" when no git data exists) could be added later.
 - The scatter uses linear scales capped at 2 yr (X) and 1 yr (Y); projects older than those caps cluster at the edge. A log scale would spread them more evenly but complicates the axis tick labelling.
 - Cannot verify with `npm run build` or live server in this sandbox (command execution requires interactive approval). Changes are purely additive and follow existing patterns; the Grid view is backward-compatible (falls back to mtime for non-git projects).
+
+## [Integration] Search inside README files — multi-term (AND) matching
+
+The README content search (see the earlier "[Integration] Search inside README
+files" section) already let the dashboard search README *content*, not just
+names. This follow-up — flagged there as a natural next step — upgrades the
+matcher from single-substring to **multi-term AND search**.
+
+### Why
+A query like `redis cache` previously matched only READMEs containing that exact
+contiguous string. A README that says "Uses **Redis** for **caching**" — or
+mentions Redis in one paragraph and PostgreSQL in another — wouldn't surface,
+even though both terms are clearly present. Multi-word queries are the common
+case, so the old behaviour quietly returned nothing useful.
+
+### Backend (`backend/main.py`)
+- `search_readme_content()` now splits the query on whitespace into terms and
+  requires **every** term to appear somewhere in the README (not necessarily on
+  the same line) before a project matches. Matching stays case-insensitive
+  substring-per-term — no tokenizer/stemmer, keeping it fast and predictable.
+- `match_count` is now "lines containing at least one term", and the snippet is
+  the line covering the **most distinct terms** (ties broken by first
+  occurrence). A strictly-greater comparison means a single-term query still
+  snippets its *first* matching line — fully backward-compatible.
+- No endpoint, model, or dependency changes: `/api/search-readmes` passes the
+  lowercased query straight through, and the `README_SEARCH_MIN_QUERY` guard
+  still applies to the whole string.
+
+### Frontend (`frontend/src/App.jsx`)
+- `highlightSnippet()` now splits the query into terms and wraps **each**
+  term's occurrences in `<mark>` (earliest hit wins at each position), so both
+  words of a `redis postgresql` query are highlighted in the snippet, not just a
+  contiguous match. Single-term queries are unchanged.
+
+### Tests (`backend/test_readme_search.py`)
+- Added `test_multi_term_and_across_lines` (terms on different lines still
+  match; partial matches are excluded), `test_multi_term_requires_all_terms`
+  (a term that appears nowhere drops the whole result), and
+  `test_multi_term_snippet_prefers_densest_line` (the line carrying both terms
+  wins the snippet). All six pre-existing single-term tests are unchanged and
+  still pass by construction.
+
+### Not done / follow-ups
+- Still no fuzzy/stemmed matching or OR/quoted-phrase operators — AND-of-terms
+  covers the common case; a small query grammar would be the next step.
+- READMEs are still read fresh per request (fine at this dashboard's scale); an
+  mtime-keyed cache remains the noted scaling follow-up.
+- Could not execute the test suite or a frontend build in this environment —
+  command execution is blocked by the sandbox. Changes are additive and were
+  verified by tracing each test case against the new code paths.

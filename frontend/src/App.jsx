@@ -1582,25 +1582,34 @@ function ProjectMilestones({ project }) {
     );
 }
 
-// Render a README snippet with the matched query term highlighted. Splits on
-// the (case-insensitive) query and wraps each hit in a <mark>.
+// Render a README snippet with each matched query term highlighted. The query
+// is split into whitespace-separated terms (matching the backend's AND search),
+// and every case-insensitive occurrence of any term is wrapped in a <mark>.
 function highlightSnippet(snippet, query) {
-    const q = (query || '').trim();
-    if (!q) return snippet;
+    const terms = (query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return snippet;
     const lower = snippet.toLowerCase();
-    const needle = q.toLowerCase();
     const parts = [];
     let i = 0;
     let key = 0;
     while (i < snippet.length) {
-        const hit = lower.indexOf(needle, i);
+        // Find the earliest occurrence of any term from position i.
+        let hit = -1;
+        let hitLen = 0;
+        for (const term of terms) {
+            const idx = lower.indexOf(term, i);
+            if (idx !== -1 && (hit === -1 || idx < hit)) {
+                hit = idx;
+                hitLen = term.length;
+            }
+        }
         if (hit === -1) {
             parts.push(snippet.slice(i));
             break;
         }
         if (hit > i) parts.push(snippet.slice(i, hit));
-        parts.push(<mark key={key++} className="readme-match-hit">{snippet.slice(hit, hit + needle.length)}</mark>);
-        i = hit + needle.length;
+        parts.push(<mark key={key++} className="readme-match-hit">{snippet.slice(hit, hit + hitLen)}</mark>);
+        i = hit + hitLen;
     }
     return parts;
 }

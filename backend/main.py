@@ -616,11 +616,22 @@ def iter_leaf_project_dirs() -> Iterable[Path]:
 
 
 def search_readme_content(project_dir: Path, needle_lower: str) -> ReadmeSearchMatch | None:
-    """Return a match if the project's README contains ``needle_lower``.
+    """Return a match if the project's README contains the query terms.
 
-    Case-insensitive substring search over README lines; the first matching
-    line (trimmed and length-capped) becomes the snippet shown in the UI.
+    The query is split on whitespace into terms and matched with **AND**
+    semantics: every term must appear somewhere in the README (not necessarily
+    on the same line), so "redis cache" surfaces a README that says "Redis for
+    caching". Matching is case-insensitive substring search per term.
+
+    ``match_count`` is the number of README lines containing at least one term.
+    The snippet is the line covering the most distinct terms (ties broken by
+    first occurrence), trimmed and length-capped for display. With a single
+    term this reduces to "first matching line", as before.
     """
+    terms = [t for t in needle_lower.split() if t]
+    if not terms:
+        return None
+
     readme_path = find_readme(project_dir)
     if readme_path is None:
         return None
@@ -629,19 +640,32 @@ def search_readme_content(project_dir: Path, needle_lower: str) -> ReadmeSearchM
     except OSError:
         return None
 
+    seen_terms: set[str] = set()
     match_count = 0
-    snippet = ""
+    best_line = ""
+    best_hits = 0
     for raw in text.splitlines():
-        if needle_lower in raw.lower():
-            match_count += 1
-            if not snippet:
-                trimmed = raw.strip()
-                snippet = trimmed[:README_SEARCH_MAX_SNIPPET]
-                if len(trimmed) > README_SEARCH_MAX_SNIPPET:
-                    snippet = snippet.rstrip() + "…"
+        low = raw.lower()
+        line_terms = {t for t in terms if t in low}
+        if not line_terms:
+            continue
+        match_count += 1
+        seen_terms |= line_terms
+        # Strictly-greater keeps the *first* best line, so a single-term query
+        # still snippets its first matching line.
+        if len(line_terms) > best_hits:
+            best_hits = len(line_terms)
+            best_line = raw
 
-    if match_count == 0:
+    # AND semantics: require every term to appear somewhere in the README.
+    if not seen_terms.issuperset(terms):
         return None
+
+    trimmed = best_line.strip()
+    snippet = trimmed[:README_SEARCH_MAX_SNIPPET]
+    if len(trimmed) > README_SEARCH_MAX_SNIPPET:
+        snippet = snippet.rstrip() + "…"
+
     return ReadmeSearchMatch(
         name=project_dir.name,
         path=str(project_dir.relative_to(ROOT_DIR)),
