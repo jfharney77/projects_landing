@@ -1210,3 +1210,56 @@ so no frontend or CSS changes were required.
   unavailable in this session, so the changes were reviewed by hand. Existing
   `test_health_score.py` exercises `compute_health_score` only and is unaffected by these
   edits. Logic for the new helpers and string formatting was traced manually.
+
+---
+
+## [New capability] Quick-start buttons — add Stop to the live Run controls
+
+The dashboard already had **▶ Backend / ▶ Frontend** quick-start buttons with a
+live status dot (port-poll based, `/api/run-service` + `/api/service-status`).
+The missing half was the ability to **stop** what you started — you could launch
+a dev server from a card but then had to hunt for the terminal/PID to kill it.
+This change closes that loop: services launched from the dashboard now show a
+**■ Stop** button and can be terminated in one click.
+
+### Backend (`backend/main.py`)
+- New module-level registry `_LAUNCHED_SERVICES: dict[(project_path, service) -> pgid]`.
+  Because `run_service` spawns with `start_new_session=True`, the child is its own
+  process-group leader (`pgid == pid`), so recording `proc.pid` at launch lets us
+  later signal the **whole group** — the wrapper `bash` *and* the real dev server it
+  backgrounds with `&` — even after the wrapper exits.
+- `run_service` now stores the pgid on a successful launch.
+- New `_pgid_alive(pgid)` helper (uses `os.killpg(pgid, 0)` as an existence check).
+- `LiveServiceStatus` gained `managed: bool` and `pid: int | None`. `service_status`
+  now reports whether the dashboard owns a live process for that service and
+  **reaps stale entries** (a crashed dev server) so the UI never offers a dead Stop.
+- New `POST /api/stop-service?project_path=…&service=…` endpoint: validates the path
+  with the same traversal guard as the other service endpoints, looks up the recorded
+  pgid, and `os.killpg(pgid, SIGTERM)`s the group. Services started **elsewhere** (a
+  terminal, an IDE) are deliberately left alone — we only stop what we own — returning
+  a `not_found` status with a helpful message.
+- Added `import signal`.
+
+### Frontend (`frontend/src/App.jsx`, `frontend/src/styles.css`)
+- `RunServiceButton` now reads `managed`/`pid` from the live status, adds a
+  `handleStop` (mirrors the launch flow: POST, show the result pill, then fast-poll so
+  the dot flips back to stopped once the port frees), and renders a **■ Stop** button
+  only when the service is dashboard-managed.
+- New `stopped` entry in `SERVICE_STATUS_LABELS` and an `.action-btn--stop` style
+  (danger-tinted, matching the existing `.action-btn--run` vocabulary).
+
+### Test (`backend/test_stop_service.py`)
+- Dependency-free smoke test (same pattern as `test_health_score.py`). Spawns a real
+  detached `sleep` group and covers: unmanaged stop → `not_found`; managed stop kills
+  the group and de-registers it; and `service_status` reaping a stale entry after the
+  process is killed out from under it. Run with `./.venv/bin/python test_stop_service.py`.
+
+### Scope / notes
+- Stop is intentionally limited to dashboard-launched services, identified by the
+  process group we recorded — no PID-by-port guessing, which is unreliable on WSL.
+- SIGTERM (graceful) is used; a follow-up could escalate to SIGKILL after a timeout if a
+  server ignores the term, and could surface the managed PID/uptime on the card.
+- Python execution (`py_compile` / the smoke test) required interactive approval that was
+  unavailable in this session, so the changes were reviewed by hand. The additions are
+  self-contained: one registry, two helpers, one model extension, one endpoint, and an
+  additive frontend button — existing run/status behavior is unchanged.

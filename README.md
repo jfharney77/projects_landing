@@ -102,3 +102,6 @@ defaults. `GET /api/scan-config` returns the active config (re-read on each call
 - `GET /api/projects`: list of top-level folders with summary and git repo flag
 - `GET /api/readme/{project_path}`: raw README content for a project
 - `GET /api/search-readmes?q=…`: search README *content* across all projects (returns per-project match count + first-line snippet)
+- `POST /api/run-service?project_path=…&service=backend|frontend`: launch a project's dev service (quick-start buttons)
+- `GET /api/service-status?project_path=…&service=…`: live status of a service (running / configured port / whether this dashboard manages it)
+- `POST /api/stop-service?project_path=…&service=…`: stop a service this dashboard previously launched

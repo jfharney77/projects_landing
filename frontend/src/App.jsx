@@ -177,6 +177,7 @@ const ACTIVITY_POLL_MS = 10000;
 const SERVICE_STATUS_LABELS = {
     started: { text: 'Launched', color: 'var(--accent-2)' },
     already_running: { text: 'Already running', color: 'var(--accent)' },
+    stopped: { text: 'Stopped', color: 'var(--muted)' },
     not_found: { text: 'Not found', color: 'var(--danger)' },
     error: { text: 'Error', color: 'var(--danger)' },
 };
@@ -1101,8 +1102,29 @@ function RunServiceButton({ project, service, label }) {
         setTimeout(() => mountedRef.current && setStatus(null), 4000);
     }, [project.path, service, checkStatus]);
 
+    const handleStop = useCallback(async () => {
+        setLoading(true);
+        setStatus(null);
+        try {
+            const params = new URLSearchParams({ project_path: project.path, service });
+            const res = await fetch(`${API_BASE}/api/stop-service?${params}`, { method: 'POST' });
+            if (!res.ok) throw new Error(`${res.status}`);
+            const data = await res.json();
+            setStatus(data.status);
+            // Poll quickly so the dot flips back to "stopped" once the port frees.
+            fastUntilRef.current = Date.now() + SERVICE_STATUS_FAST_POLL_WINDOW_MS;
+            checkStatus();
+        } catch {
+            setStatus('error');
+        } finally {
+            setLoading(false);
+        }
+        setTimeout(() => mountedRef.current && setStatus(null), 4000);
+    }, [project.path, service, checkStatus]);
+
     const statusInfo = status ? SERVICE_STATUS_LABELS[status] : null;
     const running = live?.running === true;
+    const managed = live?.managed === true;
     const dotTitle = live == null
         ? 'Status unknown'
         : !live.configured
@@ -1127,6 +1149,17 @@ function RunServiceButton({ project, service, label }) {
                 />
                 {loading ? '…' : running ? `${label} running` : `▶ ${label}`}
             </button>
+            {managed && (
+                <button
+                    className="action-btn action-btn--stop"
+                    type="button"
+                    onClick={handleStop}
+                    disabled={loading}
+                    title={`Stop ${label} (launched from this dashboard${live?.pid ? `, pgid ${live.pid}` : ''})`}
+                >
+                    ■ Stop
+                </button>
+            )}
             {statusInfo && (
                 <span className="run-status-pill" style={{ color: statusInfo.color }}>
                     {statusInfo.text}

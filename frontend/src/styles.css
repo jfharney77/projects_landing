@@ -1128,6 +1128,21 @@ h1 {
     50%      { box-shadow: 0 0 9px rgba(48, 209, 139, 0.95); }
 }
 
+.action-btn--stop {
+    border-color: rgba(255, 99, 99, 0.4);
+    color: #ffc9c9;
+}
+
+.action-btn--stop:hover:not(:disabled) {
+    border-color: var(--danger);
+    color: #ffffff;
+}
+
+.action-btn--stop:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
 .run-status-pill {
     font-size: 0.68rem;
     font-weight: 600;

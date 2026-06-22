@@ -5,6 +5,7 @@ import re
 import json
 import uuid
 import fnmatch
+import signal
 import subprocess
 import shutil
 from pathlib import Path
@@ -106,7 +107,7 @@ class ProjectHealth(BaseModel):
 class ServiceStatus(BaseModel):
     project: str
     service: str  # 'backend' | 'frontend'
-    status: str   # 'started' | 'already_running' | 'error' | 'not_found'
+    status: str   # 'started' | 'already_running' | 'stopped' | 'error' | 'not_found'
     message: str
     port: int | None = None
 
@@ -118,6 +119,8 @@ class LiveServiceStatus(BaseModel):
     running: bool         # True when the known port is currently bound
     configured: bool      # True when a port is known for this project/service
     port: int | None = None
+    managed: bool = False  # True when this dashboard launched (and can stop) it
+    pid: int | None = None  # process-group id of the dashboard-launched service
 
 
 class ActivityEvent(BaseModel):
@@ -872,6 +875,25 @@ def _port_is_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+# Services launched by this dashboard, keyed by (project_path, service) and
+# storing the process-group id. Because run_service spawns with
+# start_new_session=True, the spawned process is a group leader (pgid == pid),
+# so we can signal the whole group later even after the wrapper `bash` exits and
+# the real dev server keeps running as an orphaned child in that group.
+_LAUNCHED_SERVICES: dict[tuple[str, str], int] = {}
+
+
+def _pgid_alive(pgid: int) -> bool:
+    """True when a process group still has at least one live member."""
+    try:
+        os.killpg(pgid, 0)  # signal 0 = existence check only
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+    except OSError:
+        return False
+
+
 def infer_improvement_idea(project_dir: Path, tech_tags: list[str]) -> str:
     name = project_dir.name
     if name in PROJECT_IMPROVEMENTS:
@@ -1073,12 +1095,16 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
         cmd = ["bash", str(script)]
 
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        # start_new_session makes the child a session/group leader, so its pgid
+        # equals its pid. Record it so /api/stop-service can later terminate the
+        # whole group (wrapper bash + the real dev server it backgrounds).
+        _LAUNCHED_SERVICES[(project_path, service)] = proc.pid
         return ServiceStatus(
             project=project_name,
             service=service,
@@ -1116,12 +1142,68 @@ def service_status(project_path: str, service: str) -> LiveServiceStatus:
     port_map = BACKEND_PORTS if service == "backend" else FRONTEND_PORTS
     port = port_map.get(project_name)
 
+    # Is there a live process group we launched for this service? Reap stale
+    # entries (process already exited) so the UI doesn't offer a dead Stop.
+    pgid = _LAUNCHED_SERVICES.get((project_path, service))
+    if pgid is not None and not _pgid_alive(pgid):
+        _LAUNCHED_SERVICES.pop((project_path, service), None)
+        pgid = None
+
     return LiveServiceStatus(
         project=project_name,
         service=service,
         running=bool(port) and _port_is_in_use(port),
         configured=port is not None,
         port=port,
+        managed=pgid is not None,
+        pid=pgid,
+    )
+
+
+@app.post("/api/stop-service", response_model=ServiceStatus)
+def stop_service(project_path: str, service: str) -> ServiceStatus:
+    """Stop a backend/frontend service this dashboard previously launched.
+
+    Only services started via /api/run-service are stoppable — we signal the
+    process group recorded at launch. Services started elsewhere (a terminal,
+    an IDE) are intentionally left alone since we don't own their processes.
+    """
+    if service not in ("backend", "frontend"):
+        raise HTTPException(status_code=400, detail="service must be 'backend' or 'frontend'")
+
+    target = (ROOT_DIR / project_path).resolve()
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail="Project directory not found")
+    if ROOT_DIR.resolve() not in target.parents and target != ROOT_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid project path")
+
+    project_name = target.name
+    port = (BACKEND_PORTS if service == "backend" else FRONTEND_PORTS).get(project_name)
+    pgid = _LAUNCHED_SERVICES.get((project_path, service))
+
+    if pgid is None:
+        return ServiceStatus(
+            project=project_name, service=service, status="not_found",
+            message="Not started from this dashboard — stop it where you launched it.",
+            port=port,
+        )
+
+    _LAUNCHED_SERVICES.pop((project_path, service), None)
+    if not _pgid_alive(pgid):
+        return ServiceStatus(
+            project=project_name, service=service, status="stopped",
+            message=f"{service.capitalize()} was already stopped.", port=port,
+        )
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError as exc:
+        return ServiceStatus(
+            project=project_name, service=service, status="error",
+            message=f"Could not stop {service}: {exc}", port=port,
+        )
+    return ServiceStatus(
+        project=project_name, service=service, status="stopped",
+        message=f"{service.capitalize()} service stopped.", port=port,
     )
 
 
