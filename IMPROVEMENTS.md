@@ -1170,3 +1170,43 @@ replaced with a proper `.empty-state.empty-state--hint` card:
   altered beyond the three targeted call-sites.
 - Could not run `npm run build` here (interactive approval required); changes were
   reviewed by hand.
+
+## Project Health Badges — deeper checks
+
+The dashboard already shows per-project **health badges** (📄 README / 📦 deps / ⎇ git
+pills sourced from `check_project_health` and surfaced via `GET /api/projects/health`).
+This change strengthens the three named checks so the badges catch the *misleading*
+cases, not just the obviously-missing ones — all reusing the existing badge categories,
+so no frontend or CSS changes were required.
+
+### Backend (`backend/main.py`)
+
+- **README** — in addition to "Missing README", a README that exists but is an empty
+  stub (e.g. left by `touch README.md`) is now flagged as **"README is empty/stub"**.
+  A new `README_STUB_MAX_CHARS = 30` constant defines the whitespace-stripped threshold;
+  the file is read via `find_readme()` with errors ignored.
+- **requirements.txt** — in addition to "missing", a `requirements.txt` that exists but
+  pins no actual packages (blank or comment-only) is flagged as **"requirements.txt is
+  empty"** (and **"Backend requirements.txt is empty"** for the `backend/` sub-dir case).
+  New helper `_requirements_is_empty(req_file)` returns True when every line is blank or a
+  `#` comment.
+- **git** — in addition to "N uncommitted changes", commits that exist locally but have
+  not been pushed to the tracked upstream are flagged as **"N unpushed commit(s)"** via
+  `git rev-list --count @{upstream}..HEAD`. When no upstream is configured the command
+  exits non-zero and the check is silently skipped, so non-tracking repos are unaffected.
+
+### Coupling / safety
+
+- `compute_health_score()` is independent of `check_project_health()` (it takes its own
+  args), so the 0–100 score and its breakdown are unchanged — only the badge list grows.
+- All new issues reuse the existing `readme` / `deps` / `git` categories, so the frontend
+  `HealthBadge` pills and popover render the new messages with no JS/CSS changes.
+- The extra `git rev-list` runs only for projects with a `.git` dir and carries a 5s
+  timeout, matching the existing `git status --porcelain` call.
+
+### Verification
+
+- Python execution (pytest / `py_compile` / `-c`) required interactive approval that was
+  unavailable in this session, so the changes were reviewed by hand. Existing
+  `test_health_score.py` exercises `compute_health_score` only and is unaffected by these
+  edits. Logic for the new helpers and string formatting was traced manually.

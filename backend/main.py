@@ -26,6 +26,9 @@ SPECIAL_SUMMARIES = {
 }
 
 README_CANDIDATES = ["README.md", "readme.md", "README.txt", "README"]
+# A README shorter than this (after stripping whitespace) is treated as an
+# empty stub rather than real documentation.
+README_STUB_MAX_CHARS = 30
 
 # Directories whose immediate subdirectories should be expanded as child cards.
 EXPANDABLE_DIRS = {"mockups", "tutorials"}
@@ -759,25 +762,39 @@ def check_project_health(project_dir: Path) -> list[HealthIssue]:
     issues: list[HealthIssue] = []
     entries = {p.name.lower() for p in project_dir.iterdir()}
 
-    # Missing README
+    # Missing README — or a README that exists but is effectively empty (a stub
+    # left behind by `touch README.md` carries no information, so flag it too).
     has_readme = any(name in entries for name in [c.lower() for c in README_CANDIDATES])
     if not has_readme:
         issues.append(HealthIssue(level="warning", message="Missing README", category="readme"))
+    else:
+        readme_path = find_readme(project_dir)
+        if readme_path is not None:
+            try:
+                if len(readme_path.read_text(encoding="utf-8", errors="ignore").strip()) < README_STUB_MAX_CHARS:
+                    issues.append(HealthIssue(level="warning", message="README is empty/stub", category="readme"))
+            except OSError:
+                pass
 
     # Detect backend / frontend subdirs
     has_backend_dir = (project_dir / "backend").is_dir()
     has_frontend_dir = (project_dir / "frontend").is_dir()
 
-    # Missing requirements.txt for Python projects
+    # Missing requirements.txt for Python projects — or one that exists but lists
+    # no actual dependencies (blank or comment-only), which is just as misleading.
     if has_backend_dir:
         backend_dir = project_dir / "backend"
         req_file = backend_dir / "requirements.txt"
         py_files = list(backend_dir.glob("*.py"))
         if py_files and not req_file.exists():
             issues.append(HealthIssue(level="warning", message="Backend missing requirements.txt", category="deps"))
+        elif py_files and req_file.exists() and _requirements_is_empty(req_file):
+            issues.append(HealthIssue(level="warning", message="Backend requirements.txt is empty", category="deps"))
     elif any(name.endswith(".py") for name in entries):
         if "requirements.txt" not in entries:
             issues.append(HealthIssue(level="warning", message="Missing requirements.txt", category="deps"))
+        elif _requirements_is_empty(project_dir / "requirements.txt"):
+            issues.append(HealthIssue(level="warning", message="requirements.txt is empty", category="deps"))
 
     # Missing package.json for Node/frontend projects
     if has_frontend_dir:
@@ -800,10 +817,37 @@ def check_project_health(project_dir: Path) -> list[HealthIssue]:
                     message=f"{len(lines)} uncommitted change{'s' if len(lines) != 1 else ''}",
                     category="git",
                 ))
+            # Commits made locally but not pushed to the tracked upstream branch.
+            ahead = subprocess.run(
+                ["git", "-C", str(project_dir), "rev-list", "--count", "@{upstream}..HEAD"],
+                capture_output=True, text=True, timeout=5
+            )
+            if ahead.returncode == 0:
+                n = ahead.stdout.strip()
+                if n.isdigit() and int(n) > 0:
+                    count = int(n)
+                    issues.append(HealthIssue(
+                        level="warning",
+                        message=f"{count} unpushed commit{'s' if count != 1 else ''}",
+                        category="git",
+                    ))
         except (subprocess.TimeoutExpired, OSError):
             pass
 
     return issues
+
+
+def _requirements_is_empty(req_file: Path) -> bool:
+    """True when a requirements.txt exists but pins no actual packages
+    (only blank lines and `#` comments)."""
+    try:
+        for raw in req_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                return False
+        return True
+    except OSError:
+        return False
 
 
 def _find_start_script(project_dir: Path, service: str) -> Path | None:
