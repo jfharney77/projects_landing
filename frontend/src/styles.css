@@ -1934,6 +1934,53 @@ h1 {
     min-width: 0;
 }
 
+.dep-graph-degree-info {
+    display: inline-flex;
+    gap: 0.3rem;
+    margin-left: 0.5rem;
+    vertical-align: middle;
+}
+
+.dep-graph-degree {
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.05rem 0.32rem;
+    border-radius: 4px;
+    line-height: 1.4;
+}
+
+.dep-graph-degree--out {
+    background: rgba(99, 179, 237, 0.18);
+    color: var(--accent);
+    border: 1px solid rgba(99, 179, 237, 0.3);
+}
+
+.dep-graph-degree--in {
+    background: rgba(48, 209, 139, 0.15);
+    color: var(--accent-2);
+    border: 1px solid rgba(48, 209, 139, 0.28);
+}
+
+.dep-graph-compare-btn {
+    background: none;
+    border: 1px solid var(--card-border);
+    border-radius: 4px;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 0.68rem;
+    line-height: 1;
+    padding: 0.1rem 0.28rem;
+    flex-shrink: 0;
+    margin-left: auto;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.dep-graph-compare-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: rgba(99, 179, 237, 0.1);
+}
+
 /* ── Custom grouping rules ──────────────────────────────────────────────── */
 .group-manage-btn {
     text-transform: none;

@@ -1,5 +1,50 @@
 # Projects Landing — Improvements
 
+## [Polish] Dependency Graph — edge hover, degree badges, Compare integration
+
+Three polish additions to the existing Dependency Graph panel (frontend only,
+`frontend/src/App.jsx` + `frontend/src/styles.css`):
+
+### Edge hover highlight
+
+`DepGraphSVG` now tracks a `hoveredEdge` state. Each arc is rendered as a two-
+layer `<g>`: a wide transparent hit path (14 px stroke) for easy pointer
+targeting, and a visible path driven by `pointerEvents="none"`. Hovering an edge
+turns it white and thicker (2.4 px) with a white arrowhead (`#dg-arr-hi`
+marker), making it unmistakably pop from the teal active arcs. A native SVG
+`<title>` child on each `<g>` provides a browser tooltip:
+`source → target · N file(s)`.
+
+### In/Out degree badges in the detail panel
+
+When a node is selected the detail-panel title now shows small coloured pill
+badges alongside the project name:
+- **N↗** (blue tint) — number of outgoing references (this project → others)
+- **N↙** (teal tint) — number of incoming references (others → this project)
+
+Both counts are derived from the already-computed `selectedEdges` list; two new
+`useMemo`s (`outCount`, `inCount`) avoid per-render recomputation.
+
+### Compare button per referenced project
+
+Each row in the detail list now ends with a `⚖` button that navigates straight
+to the Compare view with the referenced project preselected as Project A. Reuses
+the existing `compareHashFor()` / `window.location.hash` pattern used by Stack
+Overlap Matrix and every project card. The button is only rendered when an
+`onCompare` prop is provided and the node's path is resolvable from a new
+`nameToPath` memo (`{ name → path }` built from `data.nodes`).
+
+`<DependencyGraph />` at the call site now passes
+`onCompare={(path) => { window.location.hash = compareHashFor(path); }}`.
+
+### CSS
+
+New rules in `.dep-graph-*` block:
+- `.dep-graph-degree-info` / `.dep-graph-degree--out` / `.dep-graph-degree--in`
+  — inline flex row of pill badges.
+- `.dep-graph-compare-btn` — ghost button, accent hover, `margin-left: auto` to
+  right-align within the detail row.
+
 ## Dependency Graph Visualization
 
 Added a collapsible **Dependency Graph** panel to the dashboard that shows which

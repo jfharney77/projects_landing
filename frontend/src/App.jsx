@@ -1836,6 +1836,7 @@ function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMat
 // ── Dependency graph ─────────────────────────────────────────────────────────
 
 function DepGraphSVG({ nodes, edges, selected, onSelect }) {
+    const [hoveredEdge, setHoveredEdge] = useState(null);
     const W = 560, H = 380;
     const cx = W / 2, cy = H / 2;
     const R = 148;
@@ -1886,6 +1887,9 @@ function DepGraphSVG({ nodes, edges, selected, onSelect }) {
                 <marker id="dg-arr-lo" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
                     <path d="M0,0 L8,4 L0,8 Z" fill="var(--card-border)" opacity="0.5" />
                 </marker>
+                <marker id="dg-arr-hi" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M0,0 L8,4 L0,8 Z" fill="white" opacity="0.95" />
+                </marker>
             </defs>
 
             {/* orbit ring */}
@@ -1897,16 +1901,33 @@ function DepGraphSVG({ nodes, edges, selected, onSelect }) {
                 const to = posMap[edge.target];
                 if (!from || !to) return null;
                 const active = !selected || edge.source === selected || edge.target === selected;
+                const hovered = hoveredEdge === i;
+                const dPath = edgePath(from, to);
+                const fc = edge.files.length;
+                const tooltip = `${edge.source} → ${edge.target} · ${fc} file${fc !== 1 ? 's' : ''}`;
                 return (
-                    <path
-                        key={i}
-                        d={edgePath(from, to)}
-                        fill="none"
-                        stroke={active ? 'var(--accent)' : 'var(--card-border)'}
-                        strokeWidth={active ? 1.6 : 0.7}
-                        opacity={active ? 0.8 : 0.18}
-                        markerEnd={active ? 'url(#dg-arr)' : 'url(#dg-arr-lo)'}
-                    />
+                    <g key={i}>
+                        <title>{tooltip}</title>
+                        {/* wide transparent hit area for easier hovering */}
+                        <path
+                            d={dPath}
+                            fill="none"
+                            stroke="transparent"
+                            strokeWidth={14}
+                            style={{ cursor: 'pointer' }}
+                            onMouseEnter={() => setHoveredEdge(i)}
+                            onMouseLeave={() => setHoveredEdge(null)}
+                        />
+                        <path
+                            d={dPath}
+                            fill="none"
+                            stroke={hovered ? 'white' : active ? 'var(--accent)' : 'var(--card-border)'}
+                            strokeWidth={hovered ? 2.4 : active ? 1.6 : 0.7}
+                            opacity={hovered ? 1 : active ? 0.8 : 0.18}
+                            markerEnd={hovered ? 'url(#dg-arr-hi)' : active ? 'url(#dg-arr)' : 'url(#dg-arr-lo)'}
+                            pointerEvents="none"
+                        />
+                    </g>
                 );
             })}
 
@@ -1971,7 +1992,7 @@ function DepGraphSVG({ nodes, edges, selected, onSelect }) {
     );
 }
 
-function DependencyGraph() {
+function DependencyGraph({ onCompare }) {
     const [open, setOpen] = useState(false);
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -1994,10 +2015,18 @@ function DependencyGraph() {
 
     const edgeCount = data?.edges?.length ?? 0;
 
+    const nameToPath = useMemo(() => {
+        if (!data) return {};
+        return Object.fromEntries(data.nodes.map((n) => [n.name, n.path]));
+    }, [data]);
+
     const selectedEdges = useMemo(() => {
         if (!data || !selected) return [];
         return data.edges.filter((e) => e.source === selected || e.target === selected);
     }, [data, selected]);
+
+    const outCount = useMemo(() => selectedEdges.filter((e) => e.source === selected).length, [selectedEdges, selected]);
+    const inCount = useMemo(() => selectedEdges.filter((e) => e.target === selected).length, [selectedEdges, selected]);
 
     return (
         <div className="dep-graph">
@@ -2057,12 +2086,19 @@ function DependencyGraph() {
                             {selected && selectedEdges.length > 0 && (
                                 <div className="dep-graph-detail">
                                     <p className="dep-graph-detail-title">
-                                        <strong>{selected}</strong> — cross-project references
+                                        <strong>{selected}</strong>
+                                        {(outCount > 0 || inCount > 0) && (
+                                            <span className="dep-graph-degree-info">
+                                                {outCount > 0 && <span className="dep-graph-degree dep-graph-degree--out" title="outgoing references">{outCount}↗</span>}
+                                                {inCount > 0 && <span className="dep-graph-degree dep-graph-degree--in" title="incoming references">{inCount}↙</span>}
+                                            </span>
+                                        )}
                                     </p>
                                     <ul className="dep-graph-detail-list">
                                         {selectedEdges.map((edge, i) => {
                                             const isOut = edge.source === selected;
                                             const other = isOut ? edge.target : edge.source;
+                                            const otherPath = nameToPath[other];
                                             return (
                                                 <li key={i} className="dep-graph-detail-edge">
                                                     <span
@@ -2073,6 +2109,14 @@ function DependencyGraph() {
                                                     </span>
                                                     <span className="dep-graph-edge-name">{other}</span>
                                                     <span className="dep-graph-edge-files">{edge.files.join(', ')}</span>
+                                                    {onCompare && otherPath && (
+                                                        <button
+                                                            className="dep-graph-compare-btn"
+                                                            type="button"
+                                                            title={`Compare ${selected} with ${other}`}
+                                                            onClick={() => onCompare(otherPath)}
+                                                        >⚖</button>
+                                                    )}
                                                 </li>
                                             );
                                         })}
@@ -3051,7 +3095,7 @@ function App() {
                         leaves={allLeaves}
                         onCompare={(path) => { window.location.hash = compareHashFor(path); }}
                     />
-                    <DependencyGraph />
+                    <DependencyGraph onCompare={(path) => { window.location.hash = compareHashFor(path); }} />
                     <SearchBar
                         query={query}
                         onQuery={setQuery}
