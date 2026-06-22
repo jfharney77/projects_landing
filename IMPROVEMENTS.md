@@ -1377,3 +1377,45 @@ Changing the sort order, repo filter, stack filter, or group mode now remounts t
 ### Group-expand animation
 
 `.group-grid` gains `animation: group-expand 0.22s ease-out both`. `@keyframes group-expand` fades and slides the grid in from -4 px when a collapsed group header is clicked. The inner cards' `card-in` animations then cascade on top of this. Both new animations are suppressed by `prefers-reduced-motion: reduce`.
+
+## [UX] Repo freshness heatmap — activity intensity by project age and last commit date
+
+Enhanced the existing Freshness Map panel with two complementary views and more accurate commit-based freshness data.
+
+### What changed
+
+#### Backend (`backend/main.py`)
+
+- Added `last_commit_epoch: float | None` and `first_commit_epoch: float | None` to `ProjectSummary`, both defaulting to `None`.
+- New `git_first_commit_epoch(project_dir)` helper: runs `git log --reverse --format=%ct`, takes the first line, and returns it as a float timestamp (or `None` for projects without a git repo or with no commits). Mirrors the existing `git_last_commit_epoch()` pattern.
+- `build_project()` now calls both helpers (guarded by `has_git`) and populates the new fields, so they flow through `GET /api/projects` for all cards.
+- The existing `git_last_commit_epoch()` in `compute_health_score` is unchanged; `build_project` calls it separately so the value is exposed to the frontend without duplicating internal health logic.
+
+#### Frontend (`frontend/src/App.jsx`)
+
+- New `activityEpoch(p)` helper: returns `p.last_commit_epoch ?? p.last_modified_epoch ?? null`, so every freshness calculation now prefers the more-meaningful commit timestamp over mtime, with a graceful fallback for non-git projects.
+- `FreshnessHeatmap` (existing) updated to:
+  - Use `activityEpoch()` for tile colouring instead of the raw mtime — git-tracked projects now reflect actual commit activity.
+  - Show a new `"N git"` pill in the header (count of projects with a known last commit epoch).
+  - Host a `"Grid | Age vs Activity"` tab bar so the user can switch between the two views without losing state.
+  - Grid tile tooltip now says "last commit Nd ago" vs "last modified Nd ago" depending on whether git data is available.
+- New `FreshnessScatter({ leaves })` component (new "Age vs Activity" tab):
+  - Renders a compact SVG scatter plot (560 × 280 viewBox, fluid width).
+  - **X-axis**: project age (days since first commit), 0 → 2 yr.
+  - **Y-axis**: commit recency, inverted so recent commits appear at the top (0 = today, 1 yr+ = bottom).
+  - Four quadrants divided at 6-month age / 3-month recency thresholds, each with a subtle tint and label: **New & Active** · **Mature & Active** · **Fizzled** · **Dormant**.
+  - Each dot is coloured by its `FRESHNESS_BUCKETS` bucket; dot labels use the same truncation logic as the grid tiles. A native SVG `<title>` tooltip shows full name, repo age, and last commit age.
+  - A "N projects without git history omitted" note appears below the SVG when applicable, listing names when ≤ 5.
+
+#### CSS (`frontend/src/styles.css`)
+
+- `.heatmap-pill--git` — blue tint, matches the existing fresh/stale pill pattern.
+- `.heatmap-view-tabs` / `.heatmap-tab` / `.heatmap-tab--active` — small pill-style tabs that sit at the top of the heatmap body; active tab uses the existing `--accent-2` teal.
+- `.heatmap-scatter-wrap` / `.heatmap-scatter-svg` — container and fluid SVG; `overflow: visible` on the SVG so rotated Y-axis label isn't clipped.
+- Scatter text classes (`.scatter-qlabel`, `.scatter-tick`, `.scatter-axis-label`, `.scatter-dot-label`), `.scatter-pt:hover circle` radius bump, `.scatter-no-git` footnote.
+
+### Not done / follow-ups
+
+- `FreshnessScatter` only shows projects that have a `first_commit_epoch` (i.e., at least one git commit). Projects tracked only by mtime appear only in the Grid view. A hybrid placement (using mtime as a proxy for "creation" when no git data exists) could be added later.
+- The scatter uses linear scales capped at 2 yr (X) and 1 yr (Y); projects older than those caps cluster at the edge. A log scale would spread them more evenly but complicates the axis tick labelling.
+- Cannot verify with `npm run build` or live server in this sandbox (command execution requires interactive approval). Changes are purely additive and follow existing patterns; the Grid view is backward-compatible (falls back to mtime for non-git projects).

@@ -77,6 +77,8 @@ class ProjectSummary(BaseModel):
     tech_tags: list[str] = []
     improvement_idea: str = ""
     git_dirty: bool = False  # True when the repo has uncommitted changes
+    last_commit_epoch: float | None = None   # unix timestamp of latest git commit
+    first_commit_epoch: float | None = None  # unix timestamp of initial git commit (repo age)
     health_score: int = 0           # 0–100 weighted health score (see compute_health_score)
     health_signals: list["HealthSignal"] = []  # per-signal breakdown behind the score
     children: list["ProjectSummary"] = []
@@ -1861,6 +1863,26 @@ def git_last_commit_epoch(project_dir: Path) -> float | None:
         return None
 
 
+def git_first_commit_epoch(project_dir: Path) -> float | None:
+    """Return the unix timestamp of the first (oldest) commit, or None."""
+    if not (project_dir / ".git").exists() or not shutil.which("git"):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project_dir), "log", "--reverse", "--format=%ct"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    lines = result.stdout.strip().splitlines()
+    if result.returncode != 0 or not lines:
+        return None
+    try:
+        return float(lines[0])
+    except ValueError:
+        return None
+
+
 def project_known_ports(project_dir: Path) -> list[int]:
     """Return any configured service ports for a project (backend + frontend)."""
     name = project_dir.name
@@ -1960,6 +1982,8 @@ def build_project(project_dir: Path) -> ProjectSummary:
     rel_path = str(project_dir.relative_to(ROOT_DIR))
     tech_tags = infer_tech_tags(project_dir)
     git_dirty = check_git_dirty(project_dir)
+    last_commit_epoch = git_last_commit_epoch(project_dir) if has_git else None
+    first_commit_epoch = git_first_commit_epoch(project_dir) if has_git else None
     health_score, health_signals = compute_health_score(
         project_dir, has_readme=has_readme, git_dirty=git_dirty, has_git=has_git,
     )
@@ -1980,6 +2004,8 @@ def build_project(project_dir: Path) -> ProjectSummary:
         tech_tags=tech_tags,
         improvement_idea=infer_improvement_idea(project_dir, tech_tags),
         git_dirty=git_dirty,
+        last_commit_epoch=last_commit_epoch,
+        first_commit_epoch=first_commit_epoch,
         health_score=health_score,
         health_signals=health_signals,
     )

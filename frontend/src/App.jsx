@@ -23,14 +23,136 @@ function freshnessFor(epochSeconds) {
     return FRESHNESS_BUCKETS.find((b) => days < b.maxDays) || FRESHNESS_BUCKETS[FRESHNESS_BUCKETS.length - 1];
 }
 
+// Returns the best available activity epoch for a project: last git commit > last mtime.
+function activityEpoch(p) {
+    return p.last_commit_epoch ?? p.last_modified_epoch ?? null;
+}
+
+// ── Scatter: project age vs. last commit recency ──────────────────────────
+const SC_W = 560;
+const SC_H = 280;
+const SC_PAD = { left: 50, right: 20, top: 26, bottom: 38 };
+const SC_IW = SC_W - SC_PAD.left - SC_PAD.right;
+const SC_IH = SC_H - SC_PAD.top - SC_PAD.bottom;
+const AGE_MAX = 730;     // X cap: 2 years (days)
+const RECENCY_MAX = 365; // Y cap: 1 year  (days since last commit)
+// Quadrant thresholds
+const Q_AGE = 180;      // "new" vs "mature" (6 months)
+const Q_RECENCY = 90;   // "active" vs "inactive" (3 months)
+
+function FreshnessScatter({ leaves }) {
+    const points = useMemo(() => {
+        const now = Date.now() / 1000;
+        return leaves.map((p) => {
+            const firstEpoch = p.first_commit_epoch ?? null;
+            const lastEpoch = activityEpoch(p);
+            const ageDays = firstEpoch != null ? Math.max(0, (now - firstEpoch) / 86400) : null;
+            const recencyDays = lastEpoch != null ? Math.max(0, (now - lastEpoch) / 86400) : null;
+            return { p, ageDays, recencyDays };
+        });
+    }, [leaves]);
+
+    const withGit = points.filter((pt) => pt.ageDays != null && pt.recencyDays != null);
+    const noGit   = points.filter((pt) => pt.ageDays == null);
+
+    // X = age (left=young, right=old), Y = recency inverted (top=recent, bottom=stale)
+    const xOf = (days) => SC_PAD.left + Math.min(days / AGE_MAX, 1) * SC_IW;
+    const yOf = (days) => SC_PAD.top + (1 - Math.min(days / RECENCY_MAX, 1)) * SC_IH;
+
+    const qX  = xOf(Q_AGE);
+    const qY  = yOf(Q_RECENCY);
+    const xMax = SC_PAD.left + SC_IW;
+    const yMax = SC_PAD.top + SC_IH;
+
+    return (
+        <div className="heatmap-scatter-wrap">
+            <svg
+                viewBox={`0 0 ${SC_W} ${SC_H}`}
+                className="heatmap-scatter-svg"
+                role="img"
+                aria-label="Scatter plot: project age on X, last commit recency on Y"
+            >
+                {/* Quadrant tints */}
+                <rect x={SC_PAD.left} y={SC_PAD.top} width={qX - SC_PAD.left} height={qY - SC_PAD.top} fill="rgba(48,209,139,0.06)" />
+                <rect x={qX} y={SC_PAD.top} width={xMax - qX} height={qY - SC_PAD.top} fill="rgba(39,200,181,0.07)" />
+                <rect x={SC_PAD.left} y={qY} width={qX - SC_PAD.left} height={yMax - qY} fill="rgba(240,169,64,0.04)" />
+                <rect x={qX} y={qY} width={xMax - qX} height={yMax - qY} fill="rgba(122,80,96,0.07)" />
+
+                {/* Quadrant labels */}
+                <text x={SC_PAD.left + 4} y={SC_PAD.top + 11} className="scatter-qlabel">New &amp; Active</text>
+                <text x={qX + 4} y={SC_PAD.top + 11} className="scatter-qlabel">Mature &amp; Active</text>
+                <text x={SC_PAD.left + 4} y={qY + 13} className="scatter-qlabel scatter-qlabel--dim">Fizzled</text>
+                <text x={qX + 4} y={qY + 13} className="scatter-qlabel scatter-qlabel--dim">Dormant</text>
+
+                {/* Quadrant dividers */}
+                <line x1={qX} y1={SC_PAD.top} x2={qX} y2={yMax} stroke="#2e3a5a" strokeWidth="1" strokeDasharray="4 3" />
+                <line x1={SC_PAD.left} y1={qY} x2={xMax} y2={qY} stroke="#2e3a5a" strokeWidth="1" strokeDasharray="4 3" />
+
+                {/* Axes */}
+                <line x1={SC_PAD.left} y1={yMax} x2={xMax} y2={yMax} stroke="#4a5580" strokeWidth="1" />
+                <line x1={SC_PAD.left} y1={SC_PAD.top} x2={SC_PAD.left} y2={yMax} stroke="#4a5580" strokeWidth="1" />
+
+                {/* X-axis ticks */}
+                <text x={SC_PAD.left} y={yMax + 13} className="scatter-tick" textAnchor="middle">now</text>
+                <text x={xOf(180)} y={yMax + 13} className="scatter-tick" textAnchor="middle">6 mo</text>
+                <text x={xOf(365)} y={yMax + 13} className="scatter-tick" textAnchor="middle">1 yr</text>
+                <text x={xMax} y={yMax + 13} className="scatter-tick" textAnchor="end">2 yr+</text>
+
+                {/* Y-axis ticks */}
+                <text x={SC_PAD.left - 5} y={SC_PAD.top + 4} className="scatter-tick" textAnchor="end">today</text>
+                <text x={SC_PAD.left - 5} y={yOf(90) + 4} className="scatter-tick" textAnchor="end">3 mo</text>
+                <text x={SC_PAD.left - 5} y={yOf(180) + 4} className="scatter-tick" textAnchor="end">6 mo</text>
+                <text x={SC_PAD.left - 5} y={yMax + 4} className="scatter-tick" textAnchor="end">1 yr+</text>
+
+                {/* Axis labels */}
+                <text x={SC_PAD.left + SC_IW / 2} y={SC_H - 2} className="scatter-axis-label" textAnchor="middle">← Project Age →</text>
+                <text
+                    x={11}
+                    y={SC_PAD.top + SC_IH / 2}
+                    className="scatter-axis-label"
+                    textAnchor="middle"
+                    transform={`rotate(-90,11,${SC_PAD.top + SC_IH / 2})`}
+                >Commit Recency ↑</text>
+
+                {/* Project dots */}
+                {withGit.map(({ p, ageDays, recencyDays }) => {
+                    const cx = xOf(ageDays);
+                    const cy = yOf(recencyDays);
+                    const bucket = freshnessFor(activityEpoch(p));
+                    const shortName = p.name.length > 13 ? p.name.slice(0, 12) + '…' : p.name;
+                    const isGitBased = p.last_commit_epoch != null;
+                    return (
+                        <g key={p.path} className="scatter-pt">
+                            <title>
+                                {p.name}
+                                {'\n'}Repo age: {Math.round(ageDays)}d
+                                {'\n'}{isGitBased ? 'Last commit' : 'Last modified'}: {Math.round(recencyDays)}d ago
+                            </title>
+                            <circle cx={cx} cy={cy} r={5} fill={bucket.color} stroke="rgba(10,18,40,0.8)" strokeWidth="1.5" />
+                            <text x={cx + 7} y={cy + 4} className="scatter-dot-label" fill={bucket.color}>{shortName}</text>
+                        </g>
+                    );
+                })}
+            </svg>
+            {noGit.length > 0 && (
+                <p className="scatter-no-git">
+                    {noGit.length} project{noGit.length !== 1 ? 's' : ''} without git history omitted
+                    {noGit.length <= 5 ? ` (${noGit.map((pt) => pt.p.name).join(', ')})` : ''}
+                </p>
+            )}
+        </div>
+    );
+}
+
 function FreshnessHeatmap({ leaves }) {
     const [open, setOpen] = useState(true);
+    const [view, setView] = useState('grid'); // 'grid' | 'scatter'
 
     const bucketCounts = useMemo(() => {
         const counts = new Array(FRESHNESS_BUCKETS.length).fill(0);
         let unknown = 0;
         for (const p of leaves) {
-            const days = ageInDays(p.last_modified_epoch);
+            const days = ageInDays(activityEpoch(p));
             if (days === null) { unknown++; continue; }
             const idx = FRESHNESS_BUCKETS.findIndex((b) => days < b.maxDays);
             if (idx >= 0) counts[idx]++;
@@ -41,6 +163,7 @@ function FreshnessHeatmap({ leaves }) {
 
     const freshCount = bucketCounts.counts[0] + bucketCounts.counts[1];
     const staleCount = bucketCounts.counts[4] + bucketCounts.counts[5] + bucketCounts.unknown;
+    const gitTracked = leaves.filter((p) => p.last_commit_epoch != null).length;
 
     return (
         <div className="freshness-heatmap">
@@ -55,39 +178,64 @@ function FreshnessHeatmap({ leaves }) {
                 <span className="heatmap-toggle-meta">
                     {freshCount > 0 && <span className="heatmap-pill heatmap-pill--fresh">{freshCount} fresh</span>}
                     {staleCount > 0 && <span className="heatmap-pill heatmap-pill--stale">{staleCount} stale</span>}
+                    {gitTracked > 0 && <span className="heatmap-pill heatmap-pill--git">{gitTracked} git</span>}
                 </span>
             </button>
             {open && (
                 <div className="heatmap-body">
-                    <div className="heatmap-grid" role="list" aria-label="Project freshness grid">
-                        {leaves.map((p) => {
-                            const bucket = freshnessFor(p.last_modified_epoch);
-                            const days = ageInDays(p.last_modified_epoch);
-                            const ageLabel = days === null ? 'unknown age'
-                                : days < 1 ? 'today'
-                                : `${Math.round(days)}d ago`;
-                            return (
-                                <div
-                                    key={p.path}
-                                    className="heatmap-cell"
-                                    role="listitem"
-                                    style={{ '--cell-bg': bucket.color, '--cell-text': bucket.textColor }}
-                                    title={`${p.name} · ${ageLabel}`}
-                                >
-                                    <span className="heatmap-cell-name">{p.name}</span>
-                                    <span className="heatmap-cell-age">{ageLabel}</span>
-                                </div>
-                            );
-                        })}
+                    <div className="heatmap-view-tabs" role="tablist" aria-label="Heatmap view">
+                        <button
+                            className={`heatmap-tab${view === 'grid' ? ' heatmap-tab--active' : ''}`}
+                            role="tab"
+                            aria-selected={view === 'grid'}
+                            onClick={() => setView('grid')}
+                            type="button"
+                        >Grid</button>
+                        <button
+                            className={`heatmap-tab${view === 'scatter' ? ' heatmap-tab--active' : ''}`}
+                            role="tab"
+                            aria-selected={view === 'scatter'}
+                            onClick={() => setView('scatter')}
+                            type="button"
+                        >Age vs Activity</button>
                     </div>
-                    <div className="heatmap-legend" aria-label="Freshness color scale">
-                        {FRESHNESS_BUCKETS.map((b) => (
-                            <span key={b.label} className="heatmap-legend-item">
-                                <span className="heatmap-legend-swatch" style={{ background: b.color }} />
-                                <span className="heatmap-legend-label">{b.label}</span>
-                            </span>
-                        ))}
-                    </div>
+                    {view === 'grid' ? (
+                        <>
+                            <div className="heatmap-grid" role="list" aria-label="Project freshness grid">
+                                {leaves.map((p) => {
+                                    const epoch = activityEpoch(p);
+                                    const bucket = freshnessFor(epoch);
+                                    const days = ageInDays(epoch);
+                                    const isGitBased = p.last_commit_epoch != null;
+                                    const ageLabel = days === null ? 'unknown age'
+                                        : days < 1 ? 'today'
+                                        : `${Math.round(days)}d ago`;
+                                    return (
+                                        <div
+                                            key={p.path}
+                                            className="heatmap-cell"
+                                            role="listitem"
+                                            style={{ '--cell-bg': bucket.color, '--cell-text': bucket.textColor }}
+                                            title={`${p.name} · ${isGitBased ? 'last commit' : 'last modified'} ${ageLabel}`}
+                                        >
+                                            <span className="heatmap-cell-name">{p.name}</span>
+                                            <span className="heatmap-cell-age">{ageLabel}</span>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <div className="heatmap-legend" aria-label="Freshness color scale">
+                                {FRESHNESS_BUCKETS.map((b) => (
+                                    <span key={b.label} className="heatmap-legend-item">
+                                        <span className="heatmap-legend-swatch" style={{ background: b.color }} />
+                                        <span className="heatmap-legend-label">{b.label}</span>
+                                    </span>
+                                ))}
+                            </div>
+                        </>
+                    ) : (
+                        <FreshnessScatter leaves={leaves} />
+                    )}
                 </div>
             )}
         </div>

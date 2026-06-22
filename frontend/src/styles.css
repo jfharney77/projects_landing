@@ -1779,6 +1779,105 @@ h1 {
     letter-spacing: 0.3px;
 }
 
+.heatmap-pill--git {
+    background: rgba(60, 182, 255, 0.15);
+    color: #7dd3fc;
+    border: 1px solid rgba(60, 182, 255, 0.3);
+}
+
+/* ── Heatmap view tabs ─────────────────────────────────────────────────── */
+.heatmap-view-tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 10px;
+}
+
+.heatmap-tab {
+    padding: 3px 11px;
+    border-radius: 5px;
+    border: 1px solid var(--card-border);
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.heatmap-tab:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
+}
+
+.heatmap-tab--active {
+    background: rgba(39, 200, 181, 0.12);
+    color: var(--accent-2);
+    border-color: var(--accent-2);
+}
+
+/* ── Freshness scatter plot ────────────────────────────────────────────── */
+.heatmap-scatter-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.heatmap-scatter-svg {
+    width: 100%;
+    height: auto;
+    max-height: 300px;
+    display: block;
+    background: rgba(255, 255, 255, 0.02);
+    border-radius: 6px;
+    overflow: visible;
+}
+
+.scatter-qlabel {
+    font-size: 9px;
+    fill: rgba(200, 215, 255, 0.55);
+    font-family: inherit;
+    pointer-events: none;
+}
+
+.scatter-qlabel--dim {
+    fill: rgba(200, 215, 255, 0.28);
+}
+
+.scatter-tick {
+    font-size: 8px;
+    fill: rgba(140, 160, 200, 0.6);
+    font-family: inherit;
+}
+
+.scatter-axis-label {
+    font-size: 9px;
+    fill: rgba(140, 160, 200, 0.65);
+    font-family: inherit;
+}
+
+.scatter-dot-label {
+    font-size: 8.5px;
+    font-family: inherit;
+    pointer-events: none;
+    opacity: 0.82;
+}
+
+.scatter-pt circle {
+    transition: r 0.1s;
+}
+
+.scatter-pt:hover circle {
+    r: 7;
+}
+
+.scatter-no-git {
+    font-size: 0.72rem;
+    color: var(--muted);
+    margin: 0;
+    padding: 2px 0 0;
+    opacity: 0.7;
+}
+
 /* ── Stack overlap matrix ───────────────────────────────────────────────── */
 .stack-matrix {
     background: rgba(12, 16, 31, 0.6);
