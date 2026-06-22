@@ -1073,3 +1073,51 @@ each service is actually running, independent of who started it.
   this environment); changes were reviewed by hand. They are additive — the new
   endpoint/model and the new frontend state are independent of existing flows.
 - Not committed, per instructions.
+
+## [Polish] Skeleton card placeholders — Smoother list transitions (pass 2)
+
+Refined the skeleton loading experience with staggered per-card entrance
+animations and a crisper shimmer, so the transition from loading to loaded
+feels continuous rather than a cut.
+
+### What changed
+
+**Frontend only** (`frontend/src/styles.css`). No JS changes required — the
+`--skeleton-delay` CSS variable already set per card drives everything.
+
+#### Staggered card cascade (`@keyframes skeleton-card-in`)
+- Added a new `skeleton-card-in` keyframe: `opacity 0→1` + `translateY(10px→0)`
+  over 220 ms with `ease-out`.
+- Applied directly to `.skeleton-card` with `animation-delay: var(--skeleton-delay)`,
+  so card 0 fades in at t=0, card 1 at t=80ms, card 2 at t=160ms, etc. —
+  producing a left-to-right cascade rather than all 8 cards snapping in at once.
+- `animation-fill-mode: both` keeps cards invisible before their delay fires,
+  preventing a flash-then-animate artefact.
+- The shimmer on `.skeleton-line` also uses `--skeleton-delay`, so the highlight
+  starts sweeping the moment each card becomes visible — shimmer and entrance are
+  perfectly synchronised.
+
+#### Crisper shimmer wave
+- Gradient rewritten with a narrow bright peak (48–52%) flanked by wide dark
+  shoulders (0–35% / 65–100%), replacing the broad 25–75% blend. The spotlight
+  now reads as a distinct moving highlight rather than a diffuse glow.
+- `background-repeat: no-repeat` added to prevent gradient tiling artefacts on
+  wide cards.
+- Shimmer duration reduced from 1.8 s → 1.6 s for a slightly snappier feel.
+
+#### Skeleton → content crossfade timing
+- `.skeleton-list` entrance shortened to 0.14 s (`both` fill-mode) so it
+  clears quickly and the per-card cascade has room to run.
+- `.dashboard-content` fade extended from 0.24 s → 0.30 s, giving real cards
+  slightly more time to settle in, which reduces the perceived "jump" when the
+  skeleton disappears.
+
+#### Reduced-motion support
+- `@media (prefers-reduced-motion)` block extended to disable `skeleton-card-in`
+  (in addition to the existing shimmer and list-fade disables), so the stagger
+  is completely skipped for users who prefer it.
+
+### Scope / notes
+- Purely CSS — no changes to component logic, API calls, or existing JS behaviour.
+- Could not run `npm run build` here (interactive approval required); changes
+  were reviewed by hand and are additive — no existing rules were removed.
