@@ -9,6 +9,7 @@ It redirects the rule store to a temp file, so the real grouping_rules.json
 is never touched.
 """
 import tempfile
+import threading
 from pathlib import Path
 
 import main
@@ -111,6 +112,32 @@ def test_ordering_and_reorder():
     # Unknown ids in a reorder request are ignored, not fatal.
     safe = reorder_grouping_rules(ReorderGroupingRulesRequest(order=["ghost", b.id]))
     assert b.id in [r.id for r in safe]
+
+
+def test_concurrent_creates():
+    """Ten simultaneous creates must persist exactly ten distinct rules.
+
+    Without _GROUPING_RULES_LOCK, overlapping read-modify-write cycles would
+    silently drop rules (a thread appends to a stale list and overwrites a
+    sibling's append). Exactly 10 unique ids afterwards proves none were lost.
+    """
+    use_temp_store()
+    N = 10
+    start = threading.Barrier(N)  # release all threads together for max overlap
+
+    def make(i):
+        start.wait()
+        create_grouping_rule(CreateGroupingRuleRequest(name=f"G{i}", match_type="name", value=f"v{i}"))
+
+    threads = [threading.Thread(target=make, args=(i,)) for i in range(N)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    rules = list_grouping_rules()
+    assert len(rules) == N, f"expected {N} rules, got {len(rules)}"
+    assert len({r.id for r in rules}) == N, "duplicate rule ids persisted"
 
 
 if __name__ == "__main__":

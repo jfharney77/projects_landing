@@ -9,6 +9,7 @@ import fnmatch
 import signal
 import subprocess
 import shutil
+import threading
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Iterable
@@ -1529,6 +1530,11 @@ def list_last_second_runs() -> list[LastSecondRunSummary]:
 MILESTONES_FILE = Path(__file__).resolve().parent / "milestones.json"
 MILESTONE_TITLE_MAX = 200
 
+# Serializes the read-modify-write cycle (load_milestones → save_milestones) so
+# two sync handlers running concurrently in anyio's thread pool can't read the
+# same stale list and overwrite each other's changes. See CRITIQUE_SPEC_3.md.
+_MILESTONES_LOCK = threading.Lock()
+
 
 def load_milestones() -> list[dict]:
     """Read all milestones from disk; a missing/corrupt file yields an empty list."""
@@ -1542,7 +1548,14 @@ def load_milestones() -> list[dict]:
 
 
 def save_milestones(milestones: list[dict]) -> None:
-    """Atomically persist milestones to disk (write-temp-then-replace)."""
+    """Persist milestones to disk via write-temp-then-replace.
+
+    "Atomically" here refers only to filesystem-level write safety: a reader
+    always sees either the old or the new complete file, never a partial write.
+    It does NOT make the surrounding read-modify-write transactional — callers
+    that load, mutate, then save must hold ``_MILESTONES_LOCK`` for the whole
+    cycle to avoid losing concurrent updates.
+    """
     tmp = MILESTONES_FILE.with_suffix(".json.tmp")
     try:
         tmp.write_text(json.dumps(milestones, indent=2), encoding="utf-8")
@@ -1636,9 +1649,10 @@ def create_milestone(req: CreateMilestoneRequest) -> Milestone:
         done=False,
         created_at=datetime.now(tz=timezone.utc).isoformat(),
     )
-    milestones = load_milestones()
-    milestones.append(milestone.model_dump())
-    save_milestones(milestones)
+    with _MILESTONES_LOCK:
+        milestones = load_milestones()
+        milestones.append(milestone.model_dump())
+        save_milestones(milestones)
     return milestone
 
 
@@ -1648,37 +1662,39 @@ def update_milestone(milestone_id: str, req: UpdateMilestoneRequest) -> Mileston
 
     Marking a goal done stamps completed_at the first time; clearing done resets it.
     """
-    milestones = load_milestones()
-    for m in milestones:
-        if m.get("id") != milestone_id:
-            continue
-        if req.title is not None:
-            title = req.title.strip()
-            if not title:
-                raise HTTPException(status_code=400, detail="Milestone title cannot be empty.")
-            m["title"] = title[:MILESTONE_TITLE_MAX].rstrip()
-        if req.due_date is not None:
-            m["due_date"] = _validate_due_date(req.due_date)
-        if req.done is not None:
-            m["done"] = bool(req.done)
-            if req.done:
-                if not m.get("completed_at"):
-                    m["completed_at"] = datetime.now(tz=timezone.utc).isoformat()
-            else:
-                m["completed_at"] = ""
-        save_milestones(milestones)
-        return Milestone(**m)
+    with _MILESTONES_LOCK:
+        milestones = load_milestones()
+        for m in milestones:
+            if m.get("id") != milestone_id:
+                continue
+            if req.title is not None:
+                title = req.title.strip()
+                if not title:
+                    raise HTTPException(status_code=400, detail="Milestone title cannot be empty.")
+                m["title"] = title[:MILESTONE_TITLE_MAX].rstrip()
+            if req.due_date is not None:
+                m["due_date"] = _validate_due_date(req.due_date)
+            if req.done is not None:
+                m["done"] = bool(req.done)
+                if req.done:
+                    if not m.get("completed_at"):
+                        m["completed_at"] = datetime.now(tz=timezone.utc).isoformat()
+                else:
+                    m["completed_at"] = ""
+            save_milestones(milestones)
+            return Milestone(**m)
     raise HTTPException(status_code=404, detail="Milestone not found")
 
 
 @app.delete("/api/milestones/{milestone_id}")
 def delete_milestone(milestone_id: str) -> dict[str, str]:
     """Remove a goal."""
-    milestones = load_milestones()
-    remaining = [m for m in milestones if m.get("id") != milestone_id]
-    if len(remaining) == len(milestones):
-        raise HTTPException(status_code=404, detail="Milestone not found")
-    save_milestones(remaining)
+    with _MILESTONES_LOCK:
+        milestones = load_milestones()
+        remaining = [m for m in milestones if m.get("id") != milestone_id]
+        if len(remaining) == len(milestones):
+            raise HTTPException(status_code=404, detail="Milestone not found")
+        save_milestones(remaining)
     return {"status": "deleted", "id": milestone_id}
 
 
@@ -1692,6 +1708,10 @@ def delete_milestone(milestone_id: str) -> dict[str, str]:
 # the frontend (it already holds every leaf project); the backend just persists
 # the ruleset so it's shared across browsers, like milestones.
 GROUPING_RULES_FILE = Path(__file__).resolve().parent / "grouping_rules.json"
+
+# Serializes the read-modify-write cycle for grouping rules, just like
+# _MILESTONES_LOCK does for milestones. See CRITIQUE_SPEC_3.md.
+_GROUPING_RULES_LOCK = threading.Lock()
 GROUP_NAME_MAX = 80
 GROUP_VALUE_MAX = 200
 GROUPING_MATCH_TYPES = {"tag", "name", "path", "regex"}
@@ -1752,7 +1772,13 @@ def load_grouping_rules() -> list[dict]:
 
 
 def save_grouping_rules(rules: list[dict]) -> None:
-    """Atomically persist grouping rules (write-temp-then-replace)."""
+    """Persist grouping rules via write-temp-then-replace.
+
+    As with :func:`save_milestones`, "atomically" covers only filesystem-level
+    write safety, not the surrounding transaction: callers must hold
+    ``_GROUPING_RULES_LOCK`` across the load → mutate → save cycle to avoid
+    losing concurrent updates.
+    """
     tmp = GROUPING_RULES_FILE.with_suffix(".json.tmp")
     try:
         tmp.write_text(json.dumps(rules, indent=2), encoding="utf-8")
@@ -1805,58 +1831,63 @@ def list_grouping_rules() -> list[GroupingRule]:
 @app.post("/api/grouping-rules", response_model=GroupingRule)
 def create_grouping_rule(req: CreateGroupingRuleRequest) -> GroupingRule:
     """Add a custom grouping rule; it's appended at the lowest priority."""
-    rules = load_grouping_rules()
-    next_order = (max((r.get("order", 0) for r in rules), default=-1) + 1)
     match_type = _validate_match_type(req.match_type)
-    rule = GroupingRule(
-        id=uuid.uuid4().hex,
-        name=_clean_group_name(req.name),
-        match_type=match_type,
-        value=_clean_group_value(req.value, match_type),
-        enabled=bool(req.enabled),
-        order=next_order,
-    )
-    rules.append(rule.model_dump())
-    save_grouping_rules(rules)
+    name = _clean_group_name(req.name)
+    value = _clean_group_value(req.value, match_type)
+    with _GROUPING_RULES_LOCK:
+        rules = load_grouping_rules()
+        next_order = (max((r.get("order", 0) for r in rules), default=-1) + 1)
+        rule = GroupingRule(
+            id=uuid.uuid4().hex,
+            name=name,
+            match_type=match_type,
+            value=value,
+            enabled=bool(req.enabled),
+            order=next_order,
+        )
+        rules.append(rule.model_dump())
+        save_grouping_rules(rules)
     return rule
 
 
 @app.patch("/api/grouping-rules/{rule_id}", response_model=GroupingRule)
 def update_grouping_rule(rule_id: str, req: UpdateGroupingRuleRequest) -> GroupingRule:
     """Edit a grouping rule's label, criterion, enabled state, or priority."""
-    rules = load_grouping_rules()
-    for r in rules:
-        if r.get("id") != rule_id:
-            continue
-        if req.name is not None:
-            r["name"] = _clean_group_name(req.name)
-        if req.match_type is not None:
-            r["match_type"] = _validate_match_type(req.match_type)
-        # Validate value against the rule's effective match_type (post-patch), so a
-        # value-only edit on a regex rule (or a switch to regex) is still checked.
-        if req.value is not None:
-            r["value"] = _clean_group_value(req.value, r.get("match_type"))
-        elif req.match_type is not None and r.get("match_type") == "regex":
-            # Switched to regex without a new value — the existing value must still
-            # be a compilable pattern.
-            r["value"] = _clean_group_value(r.get("value", ""), "regex")
-        if req.enabled is not None:
-            r["enabled"] = bool(req.enabled)
-        if req.order is not None:
-            r["order"] = int(req.order)
-        save_grouping_rules(rules)
-        return GroupingRule(**r)
+    with _GROUPING_RULES_LOCK:
+        rules = load_grouping_rules()
+        for r in rules:
+            if r.get("id") != rule_id:
+                continue
+            if req.name is not None:
+                r["name"] = _clean_group_name(req.name)
+            if req.match_type is not None:
+                r["match_type"] = _validate_match_type(req.match_type)
+            # Validate value against the rule's effective match_type (post-patch), so a
+            # value-only edit on a regex rule (or a switch to regex) is still checked.
+            if req.value is not None:
+                r["value"] = _clean_group_value(req.value, r.get("match_type"))
+            elif req.match_type is not None and r.get("match_type") == "regex":
+                # Switched to regex without a new value — the existing value must still
+                # be a compilable pattern.
+                r["value"] = _clean_group_value(r.get("value", ""), "regex")
+            if req.enabled is not None:
+                r["enabled"] = bool(req.enabled)
+            if req.order is not None:
+                r["order"] = int(req.order)
+            save_grouping_rules(rules)
+            return GroupingRule(**r)
     raise HTTPException(status_code=404, detail="Grouping rule not found")
 
 
 @app.delete("/api/grouping-rules/{rule_id}")
 def delete_grouping_rule(rule_id: str) -> dict[str, str]:
     """Remove a grouping rule."""
-    rules = load_grouping_rules()
-    remaining = [r for r in rules if r.get("id") != rule_id]
-    if len(remaining) == len(rules):
-        raise HTTPException(status_code=404, detail="Grouping rule not found")
-    save_grouping_rules(remaining)
+    with _GROUPING_RULES_LOCK:
+        rules = load_grouping_rules()
+        remaining = [r for r in rules if r.get("id") != rule_id]
+        if len(remaining) == len(rules):
+            raise HTTPException(status_code=404, detail="Grouping rule not found")
+        save_grouping_rules(remaining)
     return {"status": "deleted", "id": rule_id}
 
 
@@ -1868,14 +1899,15 @@ def reorder_grouping_rules(req: ReorderGroupingRulesRequest) -> list[GroupingRul
     any rules not mentioned keep their relative order and are appended after.
     Unknown ids are ignored so a stale client can't corrupt the store.
     """
-    rules = load_grouping_rules()
-    by_id = {r.get("id"): r for r in rules}
-    ranked = [by_id[rid] for rid in req.order if rid in by_id]
-    leftover = [r for r in _sorted_rules(rules) if r.get("id") not in set(req.order)]
-    for i, rule in enumerate([*ranked, *leftover]):
-        rule["order"] = i
-    save_grouping_rules(rules)
-    return [GroupingRule(**r) for r in _sorted_rules(rules)]
+    with _GROUPING_RULES_LOCK:
+        rules = load_grouping_rules()
+        by_id = {r.get("id"): r for r in rules}
+        ranked = [by_id[rid] for rid in req.order if rid in by_id]
+        leftover = [r for r in _sorted_rules(rules) if r.get("id") not in set(req.order)]
+        for i, rule in enumerate([*ranked, *leftover]):
+            rule["order"] = i
+        save_grouping_rules(rules)
+        return [GroupingRule(**r) for r in _sorted_rules(rules)]
 
 
 def check_git_dirty(project_dir: Path) -> bool:

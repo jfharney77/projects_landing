@@ -1709,3 +1709,33 @@ dashboard's initial load sluggish.
   hand-rolling the same 5-line resolve/exists/parents check. Future hardening
   flows from one place. Logic is identical, so `test_stop_service.py` continues
   to pass.
+
+## CRITIQUE_SPEC_3 — serialize milestone & grouping-rule writes
+
+- **Per-store `threading.Lock`** — the milestone and grouping-rule mutation
+  endpoints shared an unprotected read-modify-write pattern (`load_*()` →
+  mutate in memory → `save_*()`). Because FastAPI runs sync `def` handlers in
+  anyio's thread pool, two overlapping requests could each read the same stale
+  list and the second writer would silently clobber the first's change. Added
+  module-level `_MILESTONES_LOCK` (after `MILESTONES_FILE`) and
+  `_GROUPING_RULES_LOCK` (after `GROUPING_RULES_FILE`), both stdlib
+  `threading.Lock()` — no new dependencies.
+- **Wrapped every write handler** — `create_milestone`, `update_milestone`,
+  `delete_milestone` now hold `_MILESTONES_LOCK` across the load→mutate→save
+  cycle; `create_grouping_rule`, `update_grouping_rule`, `delete_grouping_rule`,
+  and `reorder_grouping_rules` hold `_GROUPING_RULES_LOCK`. In
+  `create_grouping_rule` the input validation/cleaning runs *before* taking the
+  lock so the critical section stays tiny (just the read-modify-write).
+- **Read path untouched** — `list_milestones`, `milestones_progress`, and
+  `list_grouping_rules` only call `load_*` and acquire no lock; the
+  write-temp-then-replace strategy already guarantees readers see a complete
+  file.
+- **Honest docstrings** — `save_milestones` / `save_grouping_rules` no longer
+  imply transactional safety; they document that "atomically" covers only
+  filesystem-level write safety and that callers must hold the matching lock for
+  the full cycle.
+- **Tests** — `test_milestones.py::test_concurrent_updates` spawns two threads
+  (released together via a `threading.Barrier`) updating different milestones
+  and asserts both survive; `test_grouping_rules.py::test_concurrent_creates`
+  spawns 10 barrier-synchronized creates and asserts exactly 10 distinct rules
+  persist.

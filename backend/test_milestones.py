@@ -9,6 +9,7 @@ It redirects the milestone store to a temp file, so the real milestones.json
 is never touched.
 """
 import tempfile
+import threading
 from pathlib import Path
 
 import main
@@ -82,6 +83,38 @@ def test_progress():
     p = progress[proj]
     assert p.total == 3 and p.done == 1 and p.overdue == 1
     assert p.next_due == "2999-01-01"
+
+
+def test_concurrent_updates():
+    """Two simultaneous updates to different milestones must both survive.
+
+    Without _MILESTONES_LOCK, the second thread to write would clobber the
+    first's change (each reads the same stale list, then overwrites). Both
+    titles being present afterwards proves the read-modify-write is serialized.
+    """
+    use_temp_store()
+    proj = "projects_landing"
+    a = create_milestone(CreateMilestoneRequest(project_path=proj, title="a"))
+    b = create_milestone(CreateMilestoneRequest(project_path=proj, title="b"))
+
+    start = threading.Barrier(2)  # maximise overlap by releasing both at once
+
+    def rename(mid, new_title):
+        start.wait()
+        update_milestone(mid, UpdateMilestoneRequest(title=new_title))
+
+    threads = [
+        threading.Thread(target=rename, args=(a.id, "a-updated")),
+        threading.Thread(target=rename, args=(b.id, "b-updated")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    final = {m.id: m.title for m in list_milestones()}
+    assert final[a.id] == "a-updated", final
+    assert final[b.id] == "b-updated", final
 
 
 if __name__ == "__main__":
