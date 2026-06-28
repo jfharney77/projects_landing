@@ -27,13 +27,13 @@ def _patch(monkey):
 def test_perfect_score():
     now = main.datetime.now(tz=main.timezone.utc).timestamp()
     restore = _patch({
-        "git_last_commit_epoch": lambda _d: now,             # committed just now
         "project_known_ports": lambda _d: [9999],
         "_port_is_in_use": lambda _p: True,                  # port responding
     })
     try:
         score, signals = compute_health_score(
             main.ROOT_DIR, has_readme=True, git_dirty=False, has_git=True,
+            last_commit_epoch=now,                           # committed just now
         )
         assert score == 100, score
         keyed = _signals_by_key(signals)
@@ -46,13 +46,13 @@ def test_perfect_score():
 def test_worst_score():
     old = main.datetime.now(tz=main.timezone.utc).timestamp() - 400 * 86400
     restore = _patch({
-        "git_last_commit_epoch": lambda _d: old,             # ancient commit
         "project_known_ports": lambda _d: [9999],
         "_port_is_in_use": lambda _p: False,                 # port dead
     })
     try:
         score, signals = compute_health_score(
             main.ROOT_DIR, has_readme=False, git_dirty=True, has_git=True,
+            last_commit_epoch=old,                           # ancient commit
         )
         assert score == 0, score
     finally:
@@ -63,12 +63,12 @@ def test_inapplicable_signals_are_not_penalised():
     # No git repo and no known port: scored only on the README signal, which
     # is present — so a clean 100 rather than being docked for what can't be seen.
     restore = _patch({
-        "git_last_commit_epoch": lambda _d: None,
         "project_known_ports": lambda _d: [],
     })
     try:
         score, signals = compute_health_score(
             main.ROOT_DIR, has_readme=True, git_dirty=False, has_git=False,
+            last_commit_epoch=None,
         )
         keyed = _signals_by_key(signals)
         assert keyed["freshness"].applicable is False
@@ -84,12 +84,12 @@ def test_partial_freshness_decays():
     midpoint_days = (main.HEALTH_FRESH_DAYS + main.HEALTH_STALE_DAYS) / 2
     ts = main.datetime.now(tz=main.timezone.utc).timestamp() - midpoint_days * 86400
     restore = _patch({
-        "git_last_commit_epoch": lambda _d: ts,
         "project_known_ports": lambda _d: [],
     })
     try:
         _, signals = compute_health_score(
             main.ROOT_DIR, has_readme=True, git_dirty=False, has_git=True,
+            last_commit_epoch=ts,
         )
         fresh = _signals_by_key(signals)["freshness"].score
         assert 0.45 < fresh < 0.55, fresh  # roughly halfway through the decay band

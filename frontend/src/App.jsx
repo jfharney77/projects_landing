@@ -3499,6 +3499,23 @@ function App() {
                     <button
                         className="action-btn"
                         type="button"
+                        onClick={async () => {
+                            // Clear the server-side cache so the re-fetch reflects
+                            // current on-disk state, then reload the dashboard.
+                            try {
+                                await fetch(`${API_BASE}/api/projects/refresh`, { method: 'POST' });
+                            } catch {
+                                // Non-critical — fall through to a normal reload.
+                            }
+                            setProjectsRetryKey((k) => k + 1);
+                        }}
+                        title="Re-scan projects from disk (bypasses the cache)"
+                    >
+                        ⟳ Refresh
+                    </button>
+                    <button
+                        className="action-btn"
+                        type="button"
                         onClick={() => { window.location.hash = ACTIVITY_HASH; }}
                     >
                         ⚡ Activity Feed

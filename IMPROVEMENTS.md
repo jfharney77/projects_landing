@@ -1665,3 +1665,27 @@ tree has uncommitted changes, making unsaved work immediately visible at a glanc
 - `.git-dirty-dot` CSS rule — 8 px orange circle (`#f97316`) with a warm glow
   (`box-shadow: 0 0 5px rgba(249,115,22,0.7)`) that stands out against the dark
   card background without being distracting.
+
+## CRITIQUE_SPEC.md — Cache & dedupe `GET /api/projects`
+
+Addressed the unbounded, sequential, uncached project scan that made the
+dashboard's initial load sluggish.
+
+- **Server-side response cache** — added a module-level `_projects_cache`
+  (`data` + `built_at` via `time.monotonic()`) and `PROJECTS_CACHE_TTL_SECONDS`
+  (from the `PROJECTS_CACHE_TTL` env var, default 30 s). `list_projects()` now
+  serves the cached payload while fresh and only re-scans when stale/missing.
+  Factored the scan into `_build_projects()`.
+- **`POST /api/projects/refresh`** — clears the cache and rebuilds immediately,
+  for use after a known change. Wired to a new ⟳ Refresh button in the
+  dashboard header (`frontend/src/App.jsx`).
+- **Removed the duplicate git subprocess** — `compute_health_score()` now takes
+  a `last_commit_epoch` parameter instead of calling `git_last_commit_epoch()`
+  itself; `build_project()` passes the value it already computed. Halves the git
+  subprocesses per project. Updated `test_health_score.py` accordingly.
+- **`git_first_commit_epoch()`** now passes `--max-count=1` so `git log
+  --reverse` stops after the oldest commit instead of streaming the whole
+  history.
+- **Cache invalidation** — `_invalidate_projects_cache()` is called from
+  `save_readme()` (README/health changes) and `run_service()` / `stop_service()`
+  (port-reachability changes).

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import time
 import uuid
 import fnmatch
 import signal
@@ -39,6 +40,24 @@ APP_URL_HINTS = {
 }
 
 IMPROVEMENTS_FILE = ROOT_DIR / "IMPROVEMENTS.md"
+
+# ── Projects response cache ───────────────────────────────────────────────────
+# Building the /api/projects payload runs several blocking subprocess/IO calls
+# per project, so an unbounded re-scan on every page load is wasteful. We cache
+# the last successful result and reuse it until it ages past the TTL. Writes
+# that change project state (saving a README, starting/stopping a service)
+# invalidate the cache so the next read reflects the new on-disk state.
+try:
+    PROJECTS_CACHE_TTL_SECONDS = max(0, int(os.environ.get("PROJECTS_CACHE_TTL", "30")))
+except ValueError:
+    PROJECTS_CACHE_TTL_SECONDS = 30
+_projects_cache: dict = {"data": None, "built_at": 0.0}
+
+
+def _invalidate_projects_cache() -> None:
+    """Drop any cached /api/projects payload so the next read rebuilds it."""
+    _projects_cache["data"] = None
+    _projects_cache["built_at"] = 0.0
 
 # ── README auto-generation config ────────────────────────────────────────────
 # Default Claude model used to draft READMEs; override with ANTHROPIC_MODEL.
@@ -1131,6 +1150,8 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
         # equals its pid. Record it so /api/stop-service can later terminate the
         # whole group (wrapper bash + the real dev server it backgrounds).
         _LAUNCHED_SERVICES[(project_path, service)] = proc.pid
+        # Port-reachability signal will change once the service is up.
+        _invalidate_projects_cache()
         return ServiceStatus(
             project=project_name,
             service=service,
@@ -1215,6 +1236,8 @@ def stop_service(project_path: str, service: str) -> ServiceStatus:
         )
 
     _LAUNCHED_SERVICES.pop((project_path, service), None)
+    # Port-reachability signal will change once the service is down.
+    _invalidate_projects_cache()
     if not _pgid_alive(pgid):
         return ServiceStatus(
             project=project_name, service=service, status="stopped",
@@ -1457,6 +1480,9 @@ def save_readme(req: SaveReadmeRequest) -> SaveReadmeResponse:
         written = dest.write_text(content + "\n", encoding="utf-8")
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Failed to write README: {exc}")
+
+    # The has_readme signal (and thus health score) just changed on disk.
+    _invalidate_projects_cache()
 
     return SaveReadmeResponse(
         project=target.name,
@@ -1907,7 +1933,9 @@ def git_first_commit_epoch(project_dir: Path) -> float | None:
         return None
     try:
         result = subprocess.run(
-            ["git", "-C", str(project_dir), "log", "--reverse", "--format=%ct"],
+            # --max-count=1 stops git after the oldest commit instead of
+            # streaming the entire history just to read the first line.
+            ["git", "-C", str(project_dir), "log", "--reverse", "--format=%ct", "--max-count=1"],
             capture_output=True, text=True, timeout=5,
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -1938,6 +1966,7 @@ def compute_health_score(
     has_readme: bool,
     git_dirty: bool,
     has_git: bool,
+    last_commit_epoch: float | None = None,
 ) -> tuple[int, list[HealthSignal]]:
     """Compute a 0–100 health score and the per-signal breakdown behind it.
 
@@ -1948,7 +1977,9 @@ def compute_health_score(
     signals: list[HealthSignal] = []
 
     # ── Freshness: how recently was the last commit? ──────────────────────────
-    last_commit = git_last_commit_epoch(project_dir)
+    # The caller (build_project) already runs git_last_commit_epoch(); accept it
+    # as a parameter to avoid a duplicate subprocess per project.
+    last_commit = last_commit_epoch
     if last_commit is None:
         signals.append(HealthSignal(
             key="freshness", label="Commit recency",
@@ -2024,6 +2055,7 @@ def build_project(project_dir: Path) -> ProjectSummary:
     first_commit_epoch = git_first_commit_epoch(project_dir) if has_git else None
     health_score, health_signals = compute_health_score(
         project_dir, has_readme=has_readme, git_dirty=git_dirty, has_git=has_git,
+        last_commit_epoch=last_commit_epoch,
     )
     return ProjectSummary(
         name=project_dir.name,
@@ -2049,8 +2081,8 @@ def build_project(project_dir: Path) -> ProjectSummary:
     )
 
 
-@app.get("/api/projects", response_model=list[ProjectSummary])
-def list_projects() -> list[ProjectSummary]:
+def _build_projects() -> list[ProjectSummary]:
+    """Full re-scan of the workspace into ProjectSummary cards (uncached)."""
     projects: list[ProjectSummary] = []
 
     for project_dir in sorted(get_top_level_directories(), key=lambda p: p.name.lower()):
@@ -2065,6 +2097,29 @@ def list_projects() -> list[ProjectSummary]:
         projects.append(entry)
 
     return projects
+
+
+@app.get("/api/projects", response_model=list[ProjectSummary])
+def list_projects() -> list[ProjectSummary]:
+    # Serve the cached payload while it's still fresh; building it is an
+    # expensive sequence of blocking subprocess/IO calls per project.
+    cached = _projects_cache["data"]
+    if cached is not None and (
+        time.monotonic() - _projects_cache["built_at"] < PROJECTS_CACHE_TTL_SECONDS
+    ):
+        return cached
+
+    projects = _build_projects()
+    _projects_cache["data"] = projects
+    _projects_cache["built_at"] = time.monotonic()
+    return projects
+
+
+@app.post("/api/projects/refresh", response_model=list[ProjectSummary])
+def refresh_projects() -> list[ProjectSummary]:
+    """Drop the cache and rebuild immediately — for use after a known change."""
+    _invalidate_projects_cache()
+    return list_projects()
 
 
 # ── Dependency graph ──────────────────────────────────────────────────────────
