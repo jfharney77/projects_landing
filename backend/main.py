@@ -250,12 +250,22 @@ class MilestoneProgress(BaseModel):
 
 app = FastAPI(title="Projects Landing API", version="0.1.0")
 
+# Restrict cross-origin access to the local dev origins that legitimately call
+# this API. A wildcard origin combined with allow_credentials=True is invalid per
+# the CORS spec and would let any visited webpage drive the mutation endpoints
+# (run-service, stop-service, save-readme, generate-readme). Override via the
+# CORS_ORIGINS env var (comma-separated) to add other local origins.
+CORS_ORIGINS = os.environ.get(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://localhost:5177,http://127.0.0.1:5173,http://127.0.0.1:5177",
+).split(",")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[o.strip() for o in CORS_ORIGINS if o.strip()],
+    allow_credentials=False,  # no cookies used; drop the spec-invalid flag
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -1086,11 +1096,7 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
     if service not in ("backend", "frontend"):
         raise HTTPException(status_code=400, detail="service must be 'backend' or 'frontend'")
 
-    target = (ROOT_DIR / project_path).resolve()
-    if not target.exists() or not target.is_dir():
-        raise HTTPException(status_code=404, detail="Project directory not found")
-    if ROOT_DIR.resolve() not in target.parents and target != ROOT_DIR.resolve():
-        raise HTTPException(status_code=400, detail="Invalid project path")
+    target = _resolve_project_dir(project_path)
 
     project_name = target.name
     port_map = BACKEND_PORTS if service == "backend" else FRONTEND_PORTS
@@ -1112,11 +1118,14 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
         if service == "backend":
             backend_dir = target / "backend"
             if backend_dir.is_dir() and (backend_dir / "main.py").exists():
+                # Run from backend_dir via cwd= rather than interpolating the
+                # path into the shell string — no path-space breakage or
+                # metacharacter injection is possible this way.
                 cmd = ["bash", "-c",
-                    f"cd {backend_dir} && "
-                    f"([ -d .venv ] || python3 -m venv .venv) && "
-                    f".venv/bin/pip install -q -r requirements.txt 2>/dev/null; "
-                    f".venv/bin/uvicorn main:app --reload &"]
+                    "([ -d .venv ] || python3 -m venv .venv) && "
+                    ".venv/bin/pip install -q -r requirements.txt 2>/dev/null; "
+                    ".venv/bin/uvicorn main:app --reload &"]
+                work_dir = backend_dir
             else:
                 return ServiceStatus(
                     project=project_name, service=service,
@@ -1127,9 +1136,9 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
             frontend_dir = target / "frontend"
             if frontend_dir.is_dir() and (frontend_dir / "package.json").exists():
                 cmd = ["bash", "-c",
-                    f"cd {frontend_dir} && "
-                    f"([ -d node_modules ] || npm install -q) && "
-                    f"npm run dev &"]
+                    "([ -d node_modules ] || npm install -q) && "
+                    "npm run dev &"]
+                work_dir = frontend_dir
             else:
                 return ServiceStatus(
                     project=project_name, service=service,
@@ -1138,10 +1147,12 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
                 )
     else:
         cmd = ["bash", str(script)]
+        work_dir = target
 
     try:
         proc = subprocess.Popen(
             cmd,
+            cwd=work_dir,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -1179,11 +1190,7 @@ def service_status(project_path: str, service: str) -> LiveServiceStatus:
     if service not in ("backend", "frontend"):
         raise HTTPException(status_code=400, detail="service must be 'backend' or 'frontend'")
 
-    target = (ROOT_DIR / project_path).resolve()
-    if not target.exists() or not target.is_dir():
-        raise HTTPException(status_code=404, detail="Project directory not found")
-    if ROOT_DIR.resolve() not in target.parents and target != ROOT_DIR.resolve():
-        raise HTTPException(status_code=400, detail="Invalid project path")
+    target = _resolve_project_dir(project_path)
 
     project_name = target.name
     port_map = BACKEND_PORTS if service == "backend" else FRONTEND_PORTS
@@ -1218,11 +1225,7 @@ def stop_service(project_path: str, service: str) -> ServiceStatus:
     if service not in ("backend", "frontend"):
         raise HTTPException(status_code=400, detail="service must be 'backend' or 'frontend'")
 
-    target = (ROOT_DIR / project_path).resolve()
-    if not target.exists() or not target.is_dir():
-        raise HTTPException(status_code=404, detail="Project directory not found")
-    if ROOT_DIR.resolve() not in target.parents and target != ROOT_DIR.resolve():
-        raise HTTPException(status_code=400, detail="Invalid project path")
+    target = _resolve_project_dir(project_path)
 
     project_name = target.name
     port = (BACKEND_PORTS if service == "backend" else FRONTEND_PORTS).get(project_name)

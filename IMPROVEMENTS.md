@@ -1689,3 +1689,23 @@ dashboard's initial load sluggish.
 - **Cache invalidation** — `_invalidate_projects_cache()` is called from
   `save_readme()` (README/health changes) and `run_service()` / `stop_service()`
   (port-reachability changes).
+
+## CRITIQUE_SPEC_2 — service-launch attack surface hardening
+
+- **No more shell path interpolation** (`run_service`) — the `bash -c "cd {path}
+  && …"` pattern is gone. The backend/frontend fallback commands no longer
+  interpolate `backend_dir`/`frontend_dir` into the shell string; instead the
+  resolved directory is passed via `Popen(cwd=work_dir)`. This removes both the
+  path-with-spaces breakage (wrong venv dir) and the metacharacter
+  shell-injection vector (a repo whose name contains `;`/`` ` ``/`$(…)`).
+- **CORS locked down** — replaced `allow_origins=["*"]` +
+  `allow_credentials=True` (a spec-invalid combination) with an explicit
+  localhost allowlist (`http://localhost:5173/5177`, `http://127.0.0.1:…`),
+  overridable via the `CORS_ORIGINS` env var. `allow_credentials=False`, methods
+  narrowed to `GET`/`POST`, headers to `Content-Type`. A remote page can no
+  longer drive the mutation endpoints cross-origin.
+- **Single path-validation call site** — `run_service`, `service_status`, and
+  `stop_service` now call `_resolve_project_dir(project_path)` instead of each
+  hand-rolling the same 5-line resolve/exists/parents check. Future hardening
+  flows from one place. Logic is identical, so `test_stop_service.py` continues
+  to pass.
