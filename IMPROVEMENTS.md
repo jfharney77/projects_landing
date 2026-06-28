@@ -1739,3 +1739,38 @@ dashboard's initial load sluggish.
   and asserts both survive; `test_grouping_rules.py::test_concurrent_creates`
   spawns 10 barrier-synchronized creates and asserts exactly 10 distinct rules
   persist.
+
+## CRITIQUE_SPEC_4 — eliminate the per-card milestone fetch N+1
+
+- **The problem** — every `ProjectMilestones` card fired its own
+  `GET /api/milestones?project_path=…` on mount just to render the
+  `🎯 Goals done/total` button label. With N cards that's N concurrent reads of
+  `milestones.json` at page load, even though the panels start closed and the
+  aggregate `GET /api/milestones/progress` endpoint already returns every
+  project's `{total, done, overdue, next_due}` in one response.
+- **Lifted the progress fetch into `App`** — added `milestoneProgress` state (a
+  `project_path → summary` map) and a `loadMilestoneProgress` `useCallback`
+  that fetches `/api/milestones/progress` once, builds the map, and stores it.
+  A mount `useEffect` runs it on load. Failure is non-fatal (cards render
+  without counts).
+- **Threaded `progress` down the existing prop chain** — like `readmeMatches`
+  /`healthMap`, `milestoneProgress` is passed through `ProjectGroup` →
+  `ProjectCard` → `ProjectMilestones`, each card receiving
+  `milestoneProgress[path] ?? null`. An `onMilestoneChange` callback
+  (`= loadMilestoneProgress`) is threaded the same way.
+- **`ProjectMilestones` now lazy-loads** — removed the mount `load()`; the full
+  milestone list is fetched only the first time the panel opens (effect gated on
+  `open && !loaded`, with a `cancelled` guard). The button label derives from
+  the injected `progress` summary until the panel has loaded, then prefers the
+  live local counts so optimistic add/toggle/delete stay accurate.
+- **Progress stays fresh after mutations** — `addGoal`, `toggleGoal`, and
+  `deleteGoal` call `onMutate?.()` on success, triggering one re-fetch of
+  `/api/milestones/progress` in `App` (one request, not N) so other cards and
+  the button counts reflect the change.
+- **Empty state** — "No goals yet" now shows on `loaded && !loading &&
+  milestones.length === 0` (added a `loading` flag) rather than gating on a
+  mount load that no longer happens.
+- **Backend untouched** — `/api/milestones/progress` already existed and is what
+  `MilestonesOverview` uses; no API changes. Net effect on a 15-project load:
+  milestone requests drop from 16 to 1, and per-card panel data is fetched only
+  on intentional open.

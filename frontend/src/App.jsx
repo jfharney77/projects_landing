@@ -1506,38 +1506,57 @@ function todayIso() {
 }
 
 // Per-project goal tracker. Self-contained like ProjectNotes, but server-backed
-// (goals persist across browsers via the /api/milestones endpoints). Loads on
-// mount so the button can show live done/total progress without being opened.
-function ProjectMilestones({ project }) {
+// (goals persist across browsers via the /api/milestones endpoints). The button
+// label (done/total + overdue) is derived from the `progress` summary injected
+// by App — fetched once for every project via /api/milestones/progress — so no
+// per-card request fires on page load. The full milestone list is fetched lazily
+// the first time the user opens the panel. After any mutation the component calls
+// `onMutate` so App can refresh the shared progress map.
+function ProjectMilestones({ project, progress = null, onMutate }) {
     const [open, setOpen] = useState(false);
     const [milestones, setMilestones] = useState([]);
     const [loaded, setLoaded] = useState(false);
+    const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [title, setTitle] = useState('');
     const [due, setDue] = useState('');
     const [busy, setBusy] = useState(false);
 
-    const load = useCallback(async () => {
-        try {
-            const res = await fetch(
-                `${API_BASE}/api/milestones?project_path=${encodeURIComponent(project.path)}`,
-            );
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            setMilestones(await res.json());
-            setError('');
-        } catch {
-            setError('Could not load goals');
-        } finally {
-            setLoaded(true);
-        }
-    }, [project.path]);
+    // Fetch the full milestone list only when the panel is first opened. Once
+    // loaded, the items live in component state until it unmounts.
+    useEffect(() => {
+        if (!open || loaded) return;
+        let cancelled = false;
+        setLoading(true);
+        fetch(`${API_BASE}/api/milestones?project_path=${encodeURIComponent(project.path)}`)
+            .then((res) => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.json();
+            })
+            .then((items) => {
+                if (cancelled) return;
+                setMilestones(items);
+                setError('');
+                setLoaded(true);
+            })
+            .catch(() => {
+                if (cancelled) return;
+                setError('Could not load goals');
+                setLoaded(true);
+            })
+            .finally(() => { if (!cancelled) setLoading(false); });
+        return () => { cancelled = true; };
+    }, [open, loaded, project.path]);
 
-    useEffect(() => { load(); }, [load]);
-
-    const total = milestones.length;
-    const doneCount = milestones.filter((m) => m.done).length;
     const today = todayIso();
-    const overdue = milestones.filter((m) => !m.done && m.due_date && m.due_date < today).length;
+    // Button label comes from the injected progress summary (no fetch needed).
+    // Once the panel has loaded the full list, prefer the live local counts so
+    // the label stays accurate after optimistic mutations.
+    const total = loaded ? milestones.length : (progress?.total ?? 0);
+    const doneCount = loaded ? milestones.filter((m) => m.done).length : (progress?.done ?? 0);
+    const overdue = loaded
+        ? milestones.filter((m) => !m.done && m.due_date && m.due_date < today).length
+        : (progress?.overdue ?? 0);
     const pct = total ? Math.round((doneCount / total) * 100) : 0;
 
     const addGoal = async (e) => {
@@ -1557,6 +1576,7 @@ function ProjectMilestones({ project }) {
             setTitle('');
             setDue('');
             setError('');
+            onMutate?.();
         } catch {
             setError('Could not add goal');
         } finally {
@@ -1576,6 +1596,7 @@ function ProjectMilestones({ project }) {
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const updated = await res.json();
             setMilestones((prev) => prev.map((x) => (x.id === m.id ? updated : x)));
+            onMutate?.();
         } catch {
             setMilestones((prev) => prev.map((x) => (x.id === m.id ? m : x)));
             setError('Could not update goal');
@@ -1588,6 +1609,7 @@ function ProjectMilestones({ project }) {
         try {
             const res = await fetch(`${API_BASE}/api/milestones/${m.id}`, { method: 'DELETE' });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            onMutate?.();
         } catch {
             setMilestones(prev);
             setError('Could not delete goal');
@@ -1649,7 +1671,7 @@ function ProjectMilestones({ project }) {
                                 </li>
                             );
                         })}
-                        {loaded && !hasGoals && (
+                        {loaded && !loading && milestones.length === 0 && (
                             <li className="milestones-empty">No goals yet — add one below.</li>
                         )}
                     </ul>
@@ -1714,7 +1736,7 @@ function highlightSnippet(snippet, query) {
     return parts;
 }
 
-function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeMatch = null, query = '' }) {
+function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeMatch = null, query = '', milestoneProgress = null, onMilestoneChange }) {
     const readmeHref = project.readme_url || (project.has_readme
         ? `${API_BASE}/api/readme/${encodeProjectPath(project.path)}`
         : '');
@@ -1840,7 +1862,7 @@ function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeM
                 >
                     ⚖ Compare
                 </button>
-                <ProjectMilestones project={project} />
+                <ProjectMilestones project={project} progress={milestoneProgress} onMutate={onMilestoneChange} />
                 <ProjectNotes project={project} />
             </div>
         </article>
@@ -2092,7 +2114,7 @@ function GroupRulesModal({ rules, busy, error, onAdd, onUpdate, onDelete, onMove
     );
 }
 
-function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMatches = {}, query = '' }) {
+function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMatches = {}, query = '', milestoneProgress = {}, onMilestoneChange }) {
     const [open, setOpen] = useState(true);
     return (
         <section className="project-group">
@@ -2104,7 +2126,7 @@ function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMat
             {open && (
                 <div className="group-grid">
                     {project.children.map((child, j) => (
-                        <ProjectCard key={child.name} project={child} onOpenRuns={onOpenRuns} healthIssues={healthMap[child.path]} cardIndex={baseIndex + j} readmeMatch={readmeMatches[child.path]} query={query} />
+                        <ProjectCard key={child.name} project={child} onOpenRuns={onOpenRuns} healthIssues={healthMap[child.path]} cardIndex={baseIndex + j} readmeMatch={readmeMatches[child.path]} query={query} milestoneProgress={milestoneProgress[child.path] ?? null} onMilestoneChange={onMilestoneChange} />
                     ))}
                 </div>
             )}
@@ -2977,6 +2999,10 @@ function App() {
     const [groupError, setGroupError] = useState('');
     // README content-search results, keyed by project path: { snippet, match_count }.
     const [readmeMatches, setReadmeMatches] = useState({});
+    // Milestone progress summary for every project, keyed by project path:
+    // { total, done, overdue, next_due }. Fetched once (one request serves all
+    // cards) so per-card goal buttons render counts without an N+1 fan-out.
+    const [milestoneProgress, setMilestoneProgress] = useState({});
     const searchRef = useRef(null);
     // Bumped when discrete filter controls change so the card list remounts and re-animates.
     const [listKey, setListKey] = useState(0);
@@ -3284,6 +3310,24 @@ function App() {
             if (timer) clearInterval(timer);
         };
     }, [route, activityLive, activityRetryKey]);
+
+    // Fetch every project's milestone progress in a single request and key it by
+    // project path. This replaces the old per-card fetch (one request per goal
+    // button on page load) with one aggregate call. Also re-run after any goal
+    // mutation so the button counts stay accurate. Failure is non-fatal — cards
+    // simply render without counts.
+    const loadMilestoneProgress = useCallback(() => {
+        fetch(`${API_BASE}/api/milestones/progress`)
+            .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+            .then((rows) => {
+                const map = {};
+                for (const row of (Array.isArray(rows) ? rows : [])) map[row.project_path] = row;
+                setMilestoneProgress(map);
+            })
+            .catch(() => {});
+    }, []);
+
+    useEffect(() => { loadMilestoneProgress(); }, [loadMilestoneProgress]);
 
     // Flatten all leaf projects (children or top-level) for filter/search.
     const allLeaves = useMemo(() =>
@@ -3624,12 +3668,14 @@ function App() {
                                     baseIndex={gi}
                                     readmeMatches={readmeMatches}
                                     query={query}
+                                    milestoneProgress={milestoneProgress}
+                                    onMilestoneChange={loadMilestoneProgress}
                                 />
                             ))
                             : filteredProjects.map((project, i) =>
                                 project.children && project.children.length > 0
-                                    ? <ProjectGroup key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthMap={healthMap} baseIndex={i} readmeMatches={readmeMatches} query={query} />
-                                    : <ProjectCard key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthIssues={healthMap[project.path]} cardIndex={i} readmeMatch={readmeMatches[project.path]} query={query} />
+                                    ? <ProjectGroup key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthMap={healthMap} baseIndex={i} readmeMatches={readmeMatches} query={query} milestoneProgress={milestoneProgress} onMilestoneChange={loadMilestoneProgress} />
+                                    : <ProjectCard key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthIssues={healthMap[project.path]} cardIndex={i} readmeMatch={readmeMatches[project.path]} query={query} milestoneProgress={milestoneProgress[project.path] ?? null} onMilestoneChange={loadMilestoneProgress} />
                             )}
                     </main>
                 </div>
