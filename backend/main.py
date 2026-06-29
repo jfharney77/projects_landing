@@ -939,8 +939,30 @@ def _port_is_in_use(port: int) -> bool:
 _LAUNCHED_SERVICES: dict[tuple[str, str], int] = {}
 
 
+def _reap_children() -> None:
+    """Harvest any of our exited child processes (non-blocking).
+
+    Services launched via /api/run-service are children of this process, so
+    when one exits it lingers as a zombie until waited on. Clearing zombies
+    is what lets _pgid_alive tell a dead service from a live one.
+    """
+    try:
+        while True:
+            wpid, _ = os.waitpid(-1, os.WNOHANG)
+            if wpid == 0:  # children remain, but none have exited yet
+                break
+    except ChildProcessError:
+        pass  # no child processes at all
+
+
 def _pgid_alive(pgid: int) -> bool:
-    """True when a process group still has at least one live member."""
+    """True when a process group still has at least one live member.
+
+    Reaps finished children first: os.killpg(pgid, 0) succeeds against a
+    zombie, so a killed-but-unwaited service would otherwise look alive
+    forever. Once reaped, the existence check correctly reports it gone.
+    """
+    _reap_children()
     try:
         os.killpg(pgid, 0)  # signal 0 = existence check only
         return True

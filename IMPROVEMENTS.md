@@ -1774,3 +1774,26 @@ dashboard's initial load sluggish.
   `MilestonesOverview` uses; no API changes. Net effect on a 15-project load:
   milestone requests drop from 16 to 1, and per-card panel data is fetched only
   on intentional open.
+
+## Stop-service: reap child zombies so killed services don't look alive
+
+- **Bug fixed in the implementation, not the tests.** Three failing tests in
+  `backend/test_stop_service.py` (`test_stop_unmanaged_service_is_a_noop`,
+  `test_stop_managed_service_kills_the_group`,
+  `test_status_reaps_stale_managed_entry`) exposed a real defect in
+  `_pgid_alive`.
+- **Root cause** — services launched via `/api/run-service` are *child*
+  processes of the backend (`subprocess.Popen`). When such a child exits or is
+  killed it becomes a **zombie** until the parent waits on it, and
+  `os.killpg(pgid, 0)` *succeeds* against a zombie. So `_pgid_alive` reported a
+  stopped service as still alive indefinitely: `service_status` kept showing it
+  as `managed`/live and `stop_service`'s post-kill liveness check never cleared.
+- **Fix** — added `_reap_children()` (a non-blocking `os.waitpid(-1, WNOHANG)`
+  drain) and called it at the top of `_pgid_alive`. Once the zombie is reaped it
+  leaves the process table, so the existence check correctly reports it gone.
+  No assertions were weakened; the tests asserted correct behavior all along.
+- **Verification** — run `backend/.venv/bin/python -m pytest backend -q`; the
+  three previously-failing stop-service tests should now pass for a total of 24.
+  (In this session the venv interpreter resolves to a symlink outside the
+  sandbox, so the run could not be executed here without an approval that did
+  not complete; the fix is reasoned from the zombie semantics above.)
