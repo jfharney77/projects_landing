@@ -1,12 +1,13 @@
 # Projects Landing
 
-First-pass web application that lists top-level project directories in the `fable5` workspace.
+Dashboard that lists the top-level project directories of a workspace folder (by default,
+the folder that contains this repo).
 
 ## Quick Directory Summary
 
 This directory contains a small full-stack app:
 
-- `backend/`: FastAPI API that scans the top-level folders in `/home/john/fable5`, generates a summary for each project, and reports whether each project has its own git repo.
+- `backend/`: FastAPI API that scans the top-level folders of the projects root (see below), generates a summary for each project, and reports whether each project has its own git repo.
 - `frontend/`: React + Vite UI that calls the backend and renders project cards.
 - `README.md`: setup, run instructions, and API notes.
 
@@ -15,14 +16,31 @@ This directory contains a small full-stack app:
 - `backend/`: FastAPI service exposing project metadata.
 - `frontend/`: React + Vite UI for browsing project summaries.
 
+## Projects root
+
+The backend scans one directory, chosen in this order:
+
+1. `PROJECTS_ROOT` environment variable
+2. `"projects_root"` in `backend/scan_config.json` (relative paths resolve against that file)
+3. the parent of this repo (the folder that contains `projects_landing/`)
+
+The backend refuses to start, with a message naming the source, if that directory does not
+exist. `GET /api/scan-config` reports the active root. To try it against the bundled fixture
+workspace:
+
+```bash
+cd backend
+PROJECTS_ROOT="$PWD/tests/fixtures/workspace" uvicorn main:app --port 8000
+```
+
 ## How To Run
 
-Use two terminals: one for backend, one for frontend.
+Use two terminals: one for backend, one for frontend. Commands are relative to the repo root.
 
 ### 1) Run backend (FastAPI)
 
 ```bash
-cd /home/john/fable5/projects_landing/backend
+cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -34,7 +52,7 @@ Backend URL: `http://localhost:8000`
 ### 2) Run frontend (React + Vite)
 
 ```bash
-cd /home/john/fable5/projects_landing/frontend
+cd frontend
 npm install
 npm run dev
 ```
@@ -56,7 +74,7 @@ npm run dev
 
 ## What You Should See
 
-- A dashboard with all top-level folders in `/home/john/fable5`.
+- A dashboard with all top-level folders in the projects root.
 - A summary for each project.
 - A git status badge (`Git Repo` or `No Repo`).
 - Special summary behavior for `last_second_usage` describing its cron-style token-expiry idea execution purpose.
@@ -91,8 +109,8 @@ folders out of the project list:
 - `walk_skip_dirs`: extra folder names pruned during deep tree walks
   (activity feed, file tree, README manifest collection).
 
-Hidden dirs (starting with `.`) and the `projects_landing` app folder are always
-skipped regardless of config. A missing or malformed file falls back to safe
+Hidden dirs (starting with `.`) and this app's own checkout are always
+skipped regardless of config. Set `SCAN_CONFIG_FILE` to use a different config file. A missing or malformed file falls back to safe
 defaults. `GET /api/scan-config` returns the active config (re-read on each call).
 
 ## API

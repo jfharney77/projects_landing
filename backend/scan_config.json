@@ -1,6 +1,9 @@
 {
   "_comment": "Controls which top-level folders the dashboard indexes. Edit this file (no code change needed) to keep junk folders out of the project list. See backend/main.py:load_scan_config for how it is applied.",
 
+  "projects_root": "",
+  "_projects_root_help": "Directory whose top-level folders are indexed. Empty means the parent of this repo. Relative paths resolve against this file's directory. The PROJECTS_ROOT environment variable overrides this.",
+
   "include": [],
   "_include_help": "Allowlist of top-level directory names. If non-empty, ONLY these are indexed and everything else is skipped. Leave empty to index everything except what 'ignore'/'ignore_globs' exclude.",
 

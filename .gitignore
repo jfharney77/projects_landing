@@ -20,3 +20,8 @@ backend/milestones.json.tmp
 # Custom grouping rules (user-defined project groups, written at runtime)
 backend/grouping_rules.json
 backend/grouping_rules.json.tmp
+.pytest_cache/
+
+# Test fixture workspace: fake projects deliberately contain files that the
+# rules above would otherwise hide (e.g. a fake .env for the risk-flag tests).
+!backend/tests/fixtures/workspace/**/.env

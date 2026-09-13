@@ -10,6 +10,7 @@ import signal
 import subprocess
 import shutil
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Iterable
@@ -19,8 +20,68 @@ from fastapi.responses import PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-APP_DIR_NAME = "projects_landing"
+BACKEND_DIR = Path(__file__).resolve().parent
+# This app's own checkout (the folder holding backend/ and frontend/). It is
+# never listed as a project, whatever it happens to be named.
+APP_DIR = BACKEND_DIR.parent
+APP_DIR_NAME = APP_DIR.name
+
+# ── Workspace root ───────────────────────────────────────────────────────────
+# The directory whose top-level folders are indexed. Resolution order:
+#   1. the PROJECTS_ROOT environment variable,
+#   2. "projects_root" in scan_config.json (relative paths are resolved
+#      against the config file's directory),
+#   3. the parent of this repo (the folder that contains projects_landing/).
+# The config file itself can be swapped with SCAN_CONFIG_FILE, which is how the
+# tests point the scanner at a fixture workspace without touching the real one.
+SCAN_CONFIG_FILE = Path(os.environ.get("SCAN_CONFIG_FILE") or (BACKEND_DIR / "scan_config.json")).expanduser()
+
+
+def resolve_root_dir(env: dict | None = None, config_file: Path | None = None) -> tuple[Path, str]:
+    """Return (root_dir, source) where source is 'env' | 'config' | 'default'.
+
+    Only works out *which* path to use; it does not check that it exists (see
+    ``validate_root_dir``), so importing the module never fails.
+    """
+    env = os.environ if env is None else env
+    config_file = SCAN_CONFIG_FILE if config_file is None else config_file
+
+    from_env = (env.get("PROJECTS_ROOT") or "").strip()
+    if from_env:
+        return Path(from_env).expanduser().resolve(), "env"
+
+    try:
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    from_config = raw.get("projects_root") if isinstance(raw, dict) else None
+    if isinstance(from_config, str) and from_config.strip():
+        candidate = Path(from_config.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = config_file.parent / candidate
+        return candidate.resolve(), "config"
+
+    return APP_DIR.parent, "default"
+
+
+def validate_root_dir(root: Path, source: str) -> None:
+    """Raise RuntimeError with an actionable message if the root is unusable."""
+    origin = {
+        "env": "PROJECTS_ROOT environment variable",
+        "config": f'"projects_root" in {SCAN_CONFIG_FILE}',
+        "default": "default (parent of the projects_landing repo)",
+    }.get(source, source)
+    if not root.exists():
+        raise RuntimeError(
+            f"Projects root {root} does not exist (from the {origin}). "
+            "Set PROJECTS_ROOT to the workspace directory you want to scan, e.g. "
+            "PROJECTS_ROOT=/path/to/workspace uvicorn main:app"
+        )
+    if not root.is_dir():
+        raise RuntimeError(f"Projects root {root} is not a directory (from the {origin}).")
+
+
+ROOT_DIR, ROOT_DIR_SOURCE = resolve_root_dir()
 SPECIAL_SUMMARIES = {
     "last_second_usage": (
         "Runs a cron-oriented idea execution workflow that triggers selected beta ideas "
@@ -249,7 +310,16 @@ class MilestoneProgress(BaseModel):
     next_due: str = ""         # earliest upcoming due_date among open milestones
 
 
-app = FastAPI(title="Projects Landing API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Refuse to start against a root that isn't there: an empty dashboard would
+    # look like "no projects" rather than "misconfigured".
+    validate_root_dir(ROOT_DIR, ROOT_DIR_SOURCE)
+    print(f"Projects Landing: scanning {ROOT_DIR} (root from {ROOT_DIR_SOURCE})", flush=True)
+    yield
+
+
+app = FastAPI(title="Projects Landing API", version="0.1.0", lifespan=lifespan)
 
 # Restrict cross-origin access to the local dev origins that legitimately call
 # this API. A wildcard origin combined with allow_credentials=True is invalid per
@@ -274,8 +344,6 @@ app.add_middleware(
 # A small JSON file (backend/scan_config.json) lets you control which top-level
 # folders get indexed without touching code, so junk dirs (node_modules, build
 # output, archives, …) stay out of the dashboard. See that file for field docs.
-SCAN_CONFIG_FILE = Path(__file__).resolve().parent / "scan_config.json"
-
 DEFAULT_SCAN_CONFIG = {
     "include": [],
     "ignore": [],
@@ -313,11 +381,12 @@ def is_indexable_top_level(name: str) -> bool:
     """Decide whether a top-level directory name should be indexed.
 
     Order of precedence:
-      1. Hidden dirs and this app's own folder are always excluded.
+      1. Hidden dirs are always excluded (this app's own folder is excluded
+         by path in get_top_level_directories).
       2. If 'include' is non-empty, it's an allowlist — only those are kept.
       3. Otherwise, exclude names in 'ignore' or matching any 'ignore_globs'.
     """
-    if name.startswith(".") or name == APP_DIR_NAME:
+    if name.startswith("."):
         return False
 
     include = SCAN_CONFIG.get("include") or []
@@ -333,8 +402,11 @@ def is_indexable_top_level(name: str) -> bool:
 
 
 def get_top_level_directories() -> Iterable[Path]:
+    app_dir = APP_DIR.resolve()
     for child in ROOT_DIR.iterdir():
         if not child.is_dir():
+            continue
+        if child.resolve() == app_dir:
             continue
         if not is_indexable_top_level(child.name):
             continue
@@ -1085,6 +1157,8 @@ def get_scan_config() -> dict:
     return {
         "config_file": str(SCAN_CONFIG_FILE),
         "config_exists": SCAN_CONFIG_FILE.exists(),
+        "projects_root": str(ROOT_DIR),
+        "projects_root_source": ROOT_DIR_SOURCE,
         **SCAN_CONFIG,
     }
 
