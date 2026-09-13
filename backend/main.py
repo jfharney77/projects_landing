@@ -1297,6 +1297,90 @@ def get_project_readme(project_path: str) -> str:
     return readme.read_text(encoding="utf-8", errors="ignore")
 
 
+# ── Workspace docs (SUMMARY.md / FRONT_END.md) ────────────────────────────────
+# The workspace root carries two hand-curated documents: SUMMARY.md (per-project
+# summary, latest change, next steps) and FRONT_END.md (how each frontend works
+# plus improvement recommendations). Both use one `## <project>` (or `###` for
+# collections) heading per project, sometimes with a parenthetical suffix, e.g.
+# "## DigitalTwinSim (shared twin frontend pattern)". We parse them into
+# per-project sections keyed by the directory name so cards can surface them.
+
+WORKSPACE_DOC_FILES = {
+    "summary": ROOT_DIR / "SUMMARY.md",
+    "frontend": ROOT_DIR / "FRONT_END.md",
+}
+
+# Headings in these docs that are structural, not project names.
+_WORKSPACE_DOC_SKIP_KEYS = frozenset({"collections"})
+
+_workspace_docs_cache: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def _doc_heading_key(heading: str) -> str:
+    """Normalize '## DigitalTwinSim (shared twin pattern)' → 'digitaltwinsim'."""
+    return heading.split("(")[0].strip().lower()
+
+
+def _parse_workspace_doc(path: Path) -> dict[str, str]:
+    """Split a workspace doc into {project_key: section_markdown}."""
+    if not path.exists():
+        return {}
+    mtime = path.stat().st_mtime
+    cached = _workspace_docs_cache.get(str(path))
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    sections: dict[str, str] = {}
+    key: str | None = None
+    lines: list[str] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        match = re.match(r"^#{2,3}\s+(.+?)\s*$", line)
+        if match:
+            if key is not None and lines:
+                sections[key] = "\n".join(lines).strip()
+            candidate = _doc_heading_key(match.group(1))
+            key = candidate if candidate not in _WORKSPACE_DOC_SKIP_KEYS else None
+            lines = []
+            continue
+        if key is not None:
+            lines.append(line)
+    if key is not None and lines:
+        sections[key] = "\n".join(lines).strip()
+
+    _workspace_docs_cache[str(path)] = (mtime, sections)
+    return sections
+
+
+class WorkspaceDocAvailability(BaseModel):
+    summary: list[str] = []   # project keys that have a SUMMARY.md section
+    frontend: list[str] = []  # project keys that have a FRONT_END.md section
+
+
+class WorkspaceDoc(BaseModel):
+    name: str
+    summary_md: str = ""
+    frontend_md: str = ""
+
+
+@app.get("/api/workspace-docs", response_model=WorkspaceDocAvailability)
+def workspace_docs_availability() -> WorkspaceDocAvailability:
+    """Which projects have curated summary / frontend-review sections."""
+    return WorkspaceDocAvailability(
+        summary=sorted(_parse_workspace_doc(WORKSPACE_DOC_FILES["summary"])),
+        frontend=sorted(_parse_workspace_doc(WORKSPACE_DOC_FILES["frontend"])),
+    )
+
+
+@app.get("/api/workspace-docs/{project_name}", response_model=WorkspaceDoc)
+def workspace_doc(project_name: str) -> WorkspaceDoc:
+    key = _doc_heading_key(project_name)
+    summary_md = _parse_workspace_doc(WORKSPACE_DOC_FILES["summary"]).get(key, "")
+    frontend_md = _parse_workspace_doc(WORKSPACE_DOC_FILES["frontend"]).get(key, "")
+    if not summary_md and not frontend_md:
+        raise HTTPException(status_code=404, detail="No workspace docs for this project")
+    return WorkspaceDoc(name=project_name, summary_md=summary_md, frontend_md=frontend_md)
+
+
 @app.get("/api/search-readmes", response_model=list[ReadmeSearchMatch])
 def search_readmes(q: str = "", limit: int = 200) -> list[ReadmeSearchMatch]:
     """Search README *content* across all listed projects.

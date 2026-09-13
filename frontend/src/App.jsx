@@ -1736,6 +1736,193 @@ function highlightSnippet(snippet, query) {
     return parts;
 }
 
+// ── Workspace docs (curated SUMMARY.md / FRONT_END.md sections) ──────────────
+// The workspace root holds two curated documents with a section per project:
+// SUMMARY.md (summary, latest change, next steps) and FRONT_END.md (how the
+// frontend works + recommendations). The backend parses them; cards that have a
+// section get a "Notes" action opening a tabbed reader. Availability is fetched
+// once and shared across all cards via a module-level promise.
+let _docsAvailabilityPromise = null;
+function fetchDocsAvailability() {
+    if (!_docsAvailabilityPromise) {
+        _docsAvailabilityPromise = fetch(`${API_BASE}/api/workspace-docs`)
+            .then((r) => (r.ok ? r.json() : { summary: [], frontend: [] }))
+            .catch(() => ({ summary: [], frontend: [] }));
+    }
+    return _docsAvailabilityPromise;
+}
+
+function docKeyFor(project) {
+    return project.name.split('(')[0].trim().toLowerCase();
+}
+
+// Minimal markdown renderer for the doc sections: paragraphs, "- " bullets,
+// **bold**, and `code`. Anything fancier stays as plain text.
+function renderDocInline(text, keyBase) {
+    const parts = [];
+    const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let last = 0;
+    let m;
+    let k = 0;
+    while ((m = re.exec(text)) !== null) {
+        if (m.index > last) parts.push(text.slice(last, m.index));
+        const token = m[0];
+        if (token.startsWith('**')) {
+            parts.push(<strong key={`${keyBase}-b${k++}`}>{token.slice(2, -2)}</strong>);
+        } else {
+            parts.push(<code key={`${keyBase}-c${k++}`}>{token.slice(1, -1)}</code>);
+        }
+        last = m.index + token.length;
+    }
+    if (last < text.length) parts.push(text.slice(last));
+    return parts;
+}
+
+function DocMarkdown({ text }) {
+    const blocks = useMemo(() => {
+        const out = [];
+        let bullets = null;
+        for (const raw of text.split('\n')) {
+            const line = raw.trimEnd();
+            if (/^\s*[-*]\s+/.test(line)) {
+                if (!bullets) { bullets = []; out.push({ type: 'ul', items: bullets }); }
+                bullets.push(line.replace(/^\s*[-*]\s+/, ''));
+            } else if (line.trim() === '') {
+                bullets = null;
+            } else {
+                bullets = null;
+                out.push({ type: 'p', text: line });
+            }
+        }
+        return out;
+    }, [text]);
+
+    return (
+        <div className="doc-md">
+            {blocks.map((b, i) => (b.type === 'ul'
+                ? (
+                    <ul key={i}>
+                        {b.items.map((item, j) => <li key={j}>{renderDocInline(item, `${i}-${j}`)}</li>)}
+                    </ul>
+                )
+                : <p key={i}>{renderDocInline(b.text, String(i))}</p>
+            ))}
+        </div>
+    );
+}
+
+function WorkspaceDocModal({ project, initialTab, onClose }) {
+    const [tab, setTab] = useState(initialTab);
+    const [doc, setDoc] = useState(null);
+    const [error, setError] = useState('');
+
+    useEffect(() => {
+        function onKey(e) {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+            }
+        }
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [onClose]);
+
+    useEffect(() => {
+        const ctrl = new AbortController();
+        fetch(`${API_BASE}/api/workspace-docs/${encodeURIComponent(docKeyFor(project))}`, { signal: ctrl.signal })
+            .then((r) => {
+                if (!r.ok) throw new Error(`Docs unavailable (${r.status})`);
+                return r.json();
+            })
+            .then(setDoc)
+            .catch((e) => { if (e.name !== 'AbortError') setError(String(e.message || e)); });
+        return () => ctrl.abort();
+    }, [project]);
+
+    const tabs = [
+        { id: 'summary', label: 'Summary & Next Steps', text: doc?.summary_md },
+        { id: 'frontend', label: 'Frontend Review', text: doc?.frontend_md },
+    ].filter((t) => doc == null || t.text);
+    const active = tabs.find((t) => t.id === tab) || tabs[0];
+
+    return (
+        <div className="palette-backdrop" onClick={onClose} role="presentation">
+            <div
+                className="palette export-modal doc-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Workspace notes for ${project.name}`}
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="palette-head">
+                    <h2>{project.name} — workspace notes</h2>
+                    <button className="palette-close" type="button" onClick={onClose} aria-label="Close">✕</button>
+                </div>
+                {tabs.length > 1 && (
+                    <div className="export-controls">
+                        <div className="filter-group" role="tablist" aria-label="Note sections">
+                            {tabs.map((t) => (
+                                <button
+                                    key={t.id}
+                                    className={`filter-btn${active?.id === t.id ? ' active' : ''}`}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={active?.id === t.id}
+                                    onClick={() => setTab(t.id)}
+                                >
+                                    {t.label}
+                                </button>
+                            ))}
+                        </div>
+                        <span className="export-meta">from {active?.id === 'frontend' ? 'FRONT_END.md' : 'SUMMARY.md'}</span>
+                    </div>
+                )}
+                <div className="doc-body">
+                    {error && <p className="doc-error">{error}</p>}
+                    {!error && doc == null && <p className="doc-loading">Loading…</p>}
+                    {!error && doc != null && active?.text && <DocMarkdown text={active.text} />}
+                </div>
+            </div>
+        </div>
+    );
+}
+
+function WorkspaceDocsButton({ project }) {
+    const [availability, setAvailability] = useState(null);
+    const [open, setOpen] = useState(false);
+
+    useEffect(() => {
+        let alive = true;
+        fetchDocsAvailability().then((a) => { if (alive) setAvailability(a); });
+        return () => { alive = false; };
+    }, []);
+
+    const key = docKeyFor(project);
+    const hasSummary = Boolean(availability && availability.summary.includes(key));
+    const hasFrontend = Boolean(availability && availability.frontend.includes(key));
+    if (!hasSummary && !hasFrontend) return null;
+
+    return (
+        <>
+            <button
+                className="action-btn"
+                type="button"
+                onClick={() => setOpen(true)}
+                title="Curated workspace notes: summary, next steps, frontend review"
+            >
+                📚 Notes
+            </button>
+            {open && (
+                <WorkspaceDocModal
+                    project={project}
+                    initialTab={hasSummary ? 'summary' : 'frontend'}
+                    onClose={() => setOpen(false)}
+                />
+            )}
+        </>
+    );
+}
+
 function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeMatch = null, query = '', milestoneProgress = null, onMilestoneChange }) {
     const readmeHref = project.readme_url || (project.has_readme
         ? `${API_BASE}/api/readme/${encodeProjectPath(project.path)}`
@@ -1862,6 +2049,7 @@ function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeM
                 >
                     ⚖ Compare
                 </button>
+                <WorkspaceDocsButton project={project} />
                 <ProjectMilestones project={project} progress={milestoneProgress} onMutate={onMilestoneChange} />
                 <ProjectNotes project={project} />
             </div>
