@@ -25,3 +25,6 @@ backend/grouping_rules.json.tmp
 # Test fixture workspace: fake projects deliberately contain files that the
 # rules above would otherwise hide (e.g. a fake .env for the risk-flag tests).
 !backend/tests/fixtures/workspace/**/.env
+
+# Incremental scan cache (SQLite, rebuilt on demand)
+backend/.scan_cache.sqlite3*

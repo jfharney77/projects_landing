@@ -8,10 +8,16 @@ tmp dir. This autouse fixture snapshots the at-risk state before each test and
 restores it after.
 """
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 
-import main
+# Keep the suite away from the real scan cache in backend/.
+os.environ.setdefault("SCAN_CACHE_DB", str(Path(tempfile.mkdtemp()) / "scan_cache.sqlite3"))
+
+import main  # noqa: E402
+from scan_cache import ScanCache  # noqa: E402
 
 # The fixture workspace holds fake projects, some with their own test files;
 # they are scan targets, not part of this suite.
@@ -22,15 +28,19 @@ collect_ignore_glob = ["tests/fixtures/*"]
 def _isolate_state():
     cwd = os.getcwd()
     root_dir = main.ROOT_DIR
-    scan_config = getattr(main, "SCAN_CONFIG", None)
+    scan_config = dict(main.SCAN_CONFIG)
     root_source = main.ROOT_DIR_SOURCE
     main._LAUNCHED_SERVICES.clear()
+    # Each test gets an empty scan cache and an idle scan worker.
+    main.wait_for_scans(30)
+    main.SCAN_CACHE = ScanCache(Path(tempfile.mkdtemp()) / "scan_cache.sqlite3")
+    main._scan_state["last_stale_check"] = 0.0
     try:
         yield
     finally:
         os.chdir(cwd)
         main.ROOT_DIR = root_dir
         main.ROOT_DIR_SOURCE = root_source
-        if scan_config is not None:
-            main.SCAN_CONFIG = scan_config
+        main.wait_for_scans(30)
+        main.SCAN_CONFIG = scan_config
         main._LAUNCHED_SERVICES.clear()

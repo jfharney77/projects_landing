@@ -6,11 +6,14 @@ import json
 import time
 import uuid
 import fnmatch
+import hashlib
 import signal
 import subprocess
 import shutil
 import threading
+from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Iterable
@@ -19,6 +22,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+from scan_cache import ScanCache
 
 BACKEND_DIR = Path(__file__).resolve().parent
 # This app's own checkout (the folder holding backend/ and frontend/). It is
@@ -103,23 +108,14 @@ APP_URL_HINTS = {
 
 IMPROVEMENTS_FILE = ROOT_DIR / "IMPROVEMENTS.md"
 
-# ── Projects response cache ───────────────────────────────────────────────────
-# Building the /api/projects payload runs several blocking subprocess/IO calls
-# per project, so an unbounded re-scan on every page load is wasteful. We cache
-# the last successful result and reuse it until it ages past the TTL. Writes
-# that change project state (saving a README, starting/stopping a service)
-# invalidate the cache so the next read reflects the new on-disk state.
+# ── Scan cache timing ────────────────────────────────────────────────────────
+# /api/projects is served from the SQLite scan cache (see "Incremental scan"
+# near the end of this file). Reads trigger a background staleness check at
+# most this often; the check compares mtime fingerprints, not full walks.
 try:
     PROJECTS_CACHE_TTL_SECONDS = max(0, int(os.environ.get("PROJECTS_CACHE_TTL", "30")))
 except ValueError:
     PROJECTS_CACHE_TTL_SECONDS = 30
-_projects_cache: dict = {"data": None, "built_at": 0.0}
-
-
-def _invalidate_projects_cache() -> None:
-    """Drop any cached /api/projects payload so the next read rebuilds it."""
-    _projects_cache["data"] = None
-    _projects_cache["built_at"] = 0.0
 
 # ── README auto-generation config ────────────────────────────────────────────
 # Default Claude model used to draft READMEs; override with ANTHROPIC_MODEL.
@@ -162,6 +158,9 @@ class ProjectSummary(BaseModel):
     first_commit_epoch: float | None = None  # unix timestamp of initial git commit (repo age)
     health_score: int = 0           # 0–100 weighted health score (see compute_health_score)
     health_signals: list["HealthSignal"] = []  # per-signal breakdown behind the score
+    skipped_dirs: list[str] = []    # scan_skip_dirs found (and not walked) inside the project
+    scanned_at: float | None = None  # when the full scan behind this entry finished (unix ts)
+    scan_pending: bool = False       # True while only a quick placeholder is available
     children: list["ProjectSummary"] = []
 
 
@@ -349,6 +348,16 @@ DEFAULT_SCAN_CONFIG = {
     "ignore": [],
     "ignore_globs": [],
     "walk_skip_dirs": [],
+    # Pruned from the per-project size/file walk and the staleness fingerprint.
+    # A bare name matches a directory anywhere; an entry containing '/' matches
+    # a path suffix (".git/objects" prunes only the object store, not .git).
+    "scan_skip_dirs": ["node_modules", ".venv", "venv", "dist", "__pycache__", ".git/objects"],
+    # Files larger than this are never read for content (READMEs, manifests,
+    # dependency-graph source scans). Their size is still counted.
+    "max_read_bytes": 2_000_000,
+    # How many directory levels below a project the staleness fingerprint looks
+    # at. Deeper edits are picked up by an explicit rescan.
+    "fingerprint_depth": 3,
 }
 
 
@@ -356,9 +365,13 @@ def load_scan_config() -> dict:
     """Load backend/scan_config.json, falling back to safe defaults.
 
     Keys prefixed with '_' (comments/help text) are ignored. A missing or
-    malformed file never breaks indexing — we just use the defaults.
+    malformed file never breaks indexing — we just use the defaults. Each key
+    must have the same type as its default (list of strings or integer).
     """
-    config = {key: list(value) for key, value in DEFAULT_SCAN_CONFIG.items()}
+    config = {
+        key: list(value) if isinstance(value, list) else value
+        for key, value in DEFAULT_SCAN_CONFIG.items()
+    }
     if not SCAN_CONFIG_FILE.exists():
         return config
     try:
@@ -367,10 +380,12 @@ def load_scan_config() -> dict:
         return config
     if not isinstance(raw, dict):
         return config
-    for key in DEFAULT_SCAN_CONFIG:
+    for key, default in DEFAULT_SCAN_CONFIG.items():
         value = raw.get(key)
-        if isinstance(value, list):
+        if isinstance(default, list) and isinstance(value, list):
             config[key] = [str(item) for item in value]
+        elif isinstance(default, int) and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            config[key] = value
     return config
 
 
@@ -492,33 +507,77 @@ def iso_modified(project_dir: Path) -> tuple[str, float]:
     return iso, ts
 
 
-def compute_disk_usage(project_dir: Path) -> tuple[int, int]:
-    """Return (total_bytes, file_count) for a project's full on-disk tree.
+def is_scan_skipped_dir(rel_posix: str, name: str) -> bool:
+    """True when a directory (path relative to its project) is in scan_skip_dirs."""
+    for entry in SCAN_CONFIG.get("scan_skip_dirs") or []:
+        entry = entry.strip("/")
+        if not entry:
+            continue
+        if "/" in entry:
+            if rel_posix == entry or rel_posix.endswith("/" + entry):
+                return True
+        elif name == entry:
+            return True
+    return False
 
-    Walks the entire tree — including dependency/build dirs and .git — because
-    those are exactly what make a project "bloated", so they belong in the
-    footprint shown on the card. Symlinks are not followed (size of the link
-    itself), and unreadable entries are skipped rather than raising.
+
+@dataclass
+class ProjectWalk:
+    disk_bytes: int = 0
+    file_count: int = 0
+    skipped_dirs: list[str] = field(default_factory=list)  # relative paths not walked
+
+
+def walk_project(project_dir: Path) -> ProjectWalk:
+    """Walk a project tree once, collecting size and file counts.
+
+    Directories in ``scan_skip_dirs`` (node_modules, virtualenvs, build output,
+    the git object store) are not descended into: on a large workspace they are
+    most of the file count and none of the signal. Their relative paths are
+    recorded in ``skipped_dirs`` so the UI can say the size excludes them.
+    Symlinks are not followed, and unreadable entries are skipped.
     """
-    total_bytes = 0
-    file_count = 0
-    stack = [project_dir]
+    walk = ProjectWalk()
+    stack: list[tuple[Path, str]] = [(project_dir, "")]
     while stack:
-        current = stack.pop()
+        current, rel = stack.pop()
         try:
             with os.scandir(current) as it:
                 for entry in it:
                     try:
+                        child_rel = f"{rel}/{entry.name}" if rel else entry.name
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
+                            if is_scan_skipped_dir(child_rel, entry.name):
+                                walk.skipped_dirs.append(child_rel)
+                                continue
+                            stack.append((Path(entry.path), child_rel))
                         elif entry.is_file(follow_symlinks=False):
-                            total_bytes += entry.stat(follow_symlinks=False).st_size
-                            file_count += 1
+                            walk.disk_bytes += entry.stat(follow_symlinks=False).st_size
+                            walk.file_count += 1
                     except OSError:
                         continue
         except OSError:
             continue
-    return total_bytes, file_count
+    walk.skipped_dirs.sort()
+    return walk
+
+
+def read_text_capped(path: Path, max_bytes: int | None = None) -> str:
+    """Read at most ``max_read_bytes`` of a text file (never the whole of a huge one)."""
+    limit = SCAN_CONFIG.get("max_read_bytes") if max_bytes is None else max_bytes
+    with path.open("rb") as fh:
+        data = fh.read(limit) if limit else fh.read()
+    return data.decode("utf-8", errors="ignore")
+
+
+def file_exceeds_read_cap(path: Path) -> bool:
+    limit = SCAN_CONFIG.get("max_read_bytes") or 0
+    if not limit:
+        return False
+    try:
+        return path.stat().st_size > limit
+    except OSError:
+        return True
 
 
 # Keywords per project for run-association scoring.
@@ -677,7 +736,10 @@ def read_readme_summary(project_dir: Path) -> str | None:
     if readme_path is None:
         return None
 
-    lines = readme_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    try:
+        lines = read_text_capped(readme_path).splitlines()
+    except OSError:
+        return None
     filtered: list[str] = []
     in_code_block = False
 
@@ -738,7 +800,7 @@ def search_readme_content(project_dir: Path, needle_lower: str) -> ReadmeSearchM
     if readme_path is None:
         return None
     try:
-        text = readme_path.read_text(encoding="utf-8", errors="ignore")
+        text = read_text_capped(readme_path)
     except OSError:
         return None
 
@@ -806,7 +868,10 @@ def infer_tech_tags(project_dir: Path) -> list[str]:
 
     if "package.json" in entries:
         tags.append("Node")
-        pkg_text = (project_dir / "package.json").read_text(encoding="utf-8", errors="ignore").lower()
+        try:
+            pkg_text = read_text_capped(project_dir / "package.json").lower()
+        except OSError:
+            pkg_text = ""
         if "react" in pkg_text:
             tags.append("React")
         if "vite" in pkg_text or "vite.config.js" in entries or "vite.config.ts" in entries:
@@ -817,7 +882,10 @@ def infer_tech_tags(project_dir: Path) -> list[str]:
         req_text = ""
         req_path = project_dir / "requirements.txt"
         if req_path.exists():
-            req_text = req_path.read_text(encoding="utf-8", errors="ignore").lower()
+            try:
+                req_text = read_text_capped(req_path).lower()
+            except OSError:
+                req_text = ""
         if "fastapi" in req_text:
             tags.append("FastAPI")
         if "langgraph" in req_text:
@@ -888,8 +956,12 @@ FRONTEND_PORTS: dict[str, int] = {
 }
 
 
-def check_project_health(project_dir: Path) -> list[HealthIssue]:
-    """Return a list of health issues for a project directory."""
+def check_project_health(project_dir: Path, include_git: bool = True) -> list[HealthIssue]:
+    """Return a list of health issues for a project directory.
+
+    ``include_git=False`` skips the git subprocess checks, for the quick
+    placeholder served before a project's first full scan.
+    """
     issues: list[HealthIssue] = []
     entries = {p.name.lower() for p in project_dir.iterdir()}
 
@@ -902,7 +974,7 @@ def check_project_health(project_dir: Path) -> list[HealthIssue]:
         readme_path = find_readme(project_dir)
         if readme_path is not None:
             try:
-                if len(readme_path.read_text(encoding="utf-8", errors="ignore").strip()) < README_STUB_MAX_CHARS:
+                if len(read_text_capped(readme_path, README_STUB_MAX_CHARS * 4).strip()) < README_STUB_MAX_CHARS:
                     issues.append(HealthIssue(level="warning", message="README is empty/stub", category="readme"))
             except OSError:
                 pass
@@ -935,11 +1007,11 @@ def check_project_health(project_dir: Path) -> list[HealthIssue]:
         pass  # static HTML — no package.json expected
 
     # Uncommitted git changes
-    if (project_dir / ".git").exists() and shutil.which("git"):
+    if include_git and (project_dir / ".git").exists() and shutil.which("git"):
         try:
             result = subprocess.run(
                 ["git", "-C", str(project_dir), "status", "--porcelain"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, timeout=5, env=GIT_ENV,
             )
             if result.returncode == 0 and result.stdout.strip():
                 lines = result.stdout.strip().splitlines()
@@ -951,7 +1023,7 @@ def check_project_health(project_dir: Path) -> list[HealthIssue]:
             # Commits made locally but not pushed to the tracked upstream branch.
             ahead = subprocess.run(
                 ["git", "-C", str(project_dir), "rev-list", "--count", "@{upstream}..HEAD"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, timeout=5, env=GIT_ENV,
             )
             if ahead.returncode == 0:
                 n = ahead.stdout.strip()
@@ -1165,25 +1237,20 @@ def get_scan_config() -> dict:
 
 @app.get("/api/projects/health", response_model=list[ProjectHealth])
 def list_project_health() -> list[ProjectHealth]:
-    """Return health issues for every top-level project."""
+    """Return health issues for every listed project, from the scan cache.
+
+    Never-scanned directories get only the file-based checks until the
+    background worker has run git on them.
+    """
+    projects, issues, _status = _cached_view()
     results: list[ProjectHealth] = []
-    for project_dir in sorted(get_top_level_directories(), key=lambda p: p.name.lower()):
-        issues = check_project_health(project_dir)
-        results.append(ProjectHealth(
-            name=project_dir.name,
-            path=str(project_dir.relative_to(ROOT_DIR)),
-            issues=issues,
-        ))
-        # Also check children for expandable dirs
-        if project_dir.name in EXPANDABLE_DIRS:
-            for child in sorted(project_dir.iterdir(), key=lambda p: p.name.lower()):
-                if child.is_dir() and not child.name.startswith("."):
-                    child_issues = check_project_health(child)
-                    results.append(ProjectHealth(
-                        name=child.name,
-                        path=str(child.relative_to(ROOT_DIR)),
-                        issues=child_issues,
-                    ))
+    for project in projects:
+        for entry in [project, *project.children]:
+            results.append(ProjectHealth(
+                name=entry.name,
+                path=entry.path,
+                issues=issues.get(entry.path, []),
+            ))
     return results
 
 
@@ -1258,8 +1325,7 @@ def run_service(project_path: str, service: str) -> ServiceStatus:
         # equals its pid. Record it so /api/stop-service can later terminate the
         # whole group (wrapper bash + the real dev server it backgrounds).
         _LAUNCHED_SERVICES[(project_path, service)] = proc.pid
-        # Port-reachability signal will change once the service is up.
-        _invalidate_projects_cache()
+        # No cache to touch: the port signal is recomputed on every read.
         return ServiceStatus(
             project=project_name,
             service=service,
@@ -1336,8 +1402,6 @@ def stop_service(project_path: str, service: str) -> ServiceStatus:
         )
 
     _LAUNCHED_SERVICES.pop((project_path, service), None)
-    # Port-reachability signal will change once the service is down.
-    _invalidate_projects_cache()
     if not _pgid_alive(pgid):
         return ServiceStatus(
             project=project_name, service=service, status="stopped",
@@ -1368,7 +1432,7 @@ def get_project_readme(project_path: str) -> str:
     if readme is None:
         raise HTTPException(status_code=404, detail="README not found")
 
-    return readme.read_text(encoding="utf-8", errors="ignore")
+    return read_text_capped(readme)
 
 
 # ── Workspace docs (SUMMARY.md / FRONT_END.md) ────────────────────────────────
@@ -1533,7 +1597,7 @@ def collect_manifests(project_dir: Path) -> str:
                 continue
             fpath = Path(current_root) / fname
             try:
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
+                text = read_text_capped(fpath, README_MAX_MANIFEST_CHARS * 4)
             except OSError:
                 continue
             if len(text) > README_MAX_MANIFEST_CHARS:
@@ -1666,7 +1730,7 @@ def save_readme(req: SaveReadmeRequest) -> SaveReadmeResponse:
         raise HTTPException(status_code=500, detail=f"Failed to write README: {exc}")
 
     # The has_readme signal (and thus health score) just changed on disk.
-    _invalidate_projects_cache()
+    enqueue_scans([target], force=True)
 
     return SaveReadmeResponse(
         project=target.name,
@@ -2090,6 +2154,11 @@ def reorder_grouping_rules(req: ReorderGroupingRulesRequest) -> list[GroupingRul
         return [GroupingRule(**r) for r in _sorted_rules(rules)]
 
 
+# Git subprocesses run read-only: GIT_OPTIONAL_LOCKS=0 stops `git status` from
+# refreshing (writing) the index of a repo the user may be working in.
+GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+
 def check_git_dirty(project_dir: Path) -> bool:
     """Return True when the project's git repo has uncommitted changes."""
     if not (project_dir / ".git").exists() or not shutil.which("git"):
@@ -2097,7 +2166,7 @@ def check_git_dirty(project_dir: Path) -> bool:
     try:
         result = subprocess.run(
             ["git", "-C", str(project_dir), "status", "--porcelain"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=GIT_ENV,
         )
         return result.returncode == 0 and bool(result.stdout.strip())
     except (subprocess.TimeoutExpired, OSError):
@@ -2129,7 +2198,7 @@ def git_last_commit_epoch(project_dir: Path) -> float | None:
     try:
         result = subprocess.run(
             ["git", "-C", str(project_dir), "log", "-1", "--format=%ct"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=GIT_ENV,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -2151,7 +2220,7 @@ def git_first_commit_epoch(project_dir: Path) -> float | None:
             # --max-count=1 stops git after the oldest commit instead of
             # streaming the entire history just to read the first line.
             ["git", "-C", str(project_dir), "log", "--reverse", "--format=%ct", "--max-count=1"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=GIT_ENV,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -2258,11 +2327,12 @@ def compute_health_score(
 
 
 def build_project(project_dir: Path) -> ProjectSummary:
+    """Full (slow) scan of one directory: tree walk, git subprocesses, health."""
     has_git = has_own_git_repo(project_dir)
     git_remote_url = detect_git_remote_url(project_dir) if has_git else ""
     has_readme = find_readme(project_dir) is not None
     modified_iso, modified_epoch = iso_modified(project_dir)
-    disk_bytes, file_count = compute_disk_usage(project_dir)
+    walk = walk_project(project_dir)
     rel_path = str(project_dir.relative_to(ROOT_DIR))
     tech_tags = infer_tech_tags(project_dir)
     git_dirty = check_git_dirty(project_dir)
@@ -2284,8 +2354,8 @@ def build_project(project_dir: Path) -> ProjectSummary:
         has_readme=has_readme,
         last_modified=modified_iso,
         last_modified_epoch=modified_epoch,
-        disk_bytes=disk_bytes,
-        file_count=file_count,
+        disk_bytes=walk.disk_bytes,
+        file_count=walk.file_count,
         tech_tags=tech_tags,
         improvement_idea=infer_improvement_idea(project_dir, tech_tags),
         git_dirty=git_dirty,
@@ -2293,11 +2363,46 @@ def build_project(project_dir: Path) -> ProjectSummary:
         first_commit_epoch=first_commit_epoch,
         health_score=health_score,
         health_signals=health_signals,
+        skipped_dirs=walk.skipped_dirs,
+    )
+
+
+def build_project_quick(project_dir: Path) -> ProjectSummary:
+    """Cheap placeholder for a directory that has never been fully scanned.
+
+    Only reads a handful of top-level files (README, package.json, .git/config):
+    no tree walk and no git subprocesses, so a cold cache still renders at once.
+    The health score is left out (scan_pending=True) rather than guessed.
+    """
+    has_git = has_own_git_repo(project_dir)
+    git_remote_url = detect_git_remote_url(project_dir) if has_git else ""
+    modified_iso, modified_epoch = iso_modified(project_dir)
+    rel_path = str(project_dir.relative_to(ROOT_DIR))
+    tech_tags = infer_tech_tags(project_dir)
+    return ProjectSummary(
+        name=project_dir.name,
+        path=rel_path,
+        summary=infer_summary(project_dir),
+        has_git_repo=has_git,
+        git_host=detect_git_host(project_dir) if has_git else "",
+        git_remote_url=git_remote_url,
+        readme_url=infer_readme_url(project_dir, git_remote_url),
+        app_url=APP_URL_HINTS.get(rel_path, ""),
+        has_readme=find_readme(project_dir) is not None,
+        last_modified=modified_iso,
+        last_modified_epoch=modified_epoch,
+        tech_tags=tech_tags,
+        improvement_idea=infer_improvement_idea(project_dir, tech_tags),
+        scan_pending=True,
     )
 
 
 def _build_projects() -> list[ProjectSummary]:
-    """Full re-scan of the workspace into ProjectSummary cards (uncached)."""
+    """Full synchronous re-scan of the workspace, bypassing the cache.
+
+    The API serves from the incremental cache instead; this stays as the
+    reference implementation the cached view must agree with.
+    """
     projects: list[ProjectSummary] = []
 
     for project_dir in sorted(get_top_level_directories(), key=lambda p: p.name.lower()):
@@ -2314,26 +2419,412 @@ def _build_projects() -> list[ProjectSummary]:
     return projects
 
 
+# ── Incremental scan ─────────────────────────────────────────────────────────
+# A full scan walks every project tree and shells out to git several times per
+# project, which on a large workspace takes far longer than a page load should.
+# So scan results are cached in SQLite, one row per directory, next to a cheap
+# mtime fingerprint of that directory. /api/projects always answers straight
+# from the cache (plus quick placeholders for never-scanned directories) and
+# asks a single background worker to re-check fingerprints; only directories
+# whose fingerprint changed are re-scanned. A full rescan of every directory is
+# an explicit action (POST /api/projects/rescan), and one project can be
+# rescanned synchronously (POST /api/projects/rescan/{path}).
+SCAN_CACHE_DB = Path(os.environ.get("SCAN_CACHE_DB") or (BACKEND_DIR / ".scan_cache.sqlite3")).expanduser()
+SCAN_CACHE = ScanCache(SCAN_CACHE_DB)
+# Bump when the cached payload shape changes so old rows count as stale.
+SCAN_SCHEMA_VERSION = 1
+# Git files whose mtimes move on commit, checkout, stage, fetch, or push.
+GIT_FINGERPRINT_FILES = ("HEAD", "index", "logs/HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD")
+_STALE_CHECK_JOB = "__stale_check__"
+
+
+class FullRescanStatus(BaseModel):
+    running: bool = False
+    started_at: float | None = None
+    finished_at: float | None = None
+    total: int = 0
+    done: int = 0
+
+
+class ScanStatus(BaseModel):
+    projects_root: str
+    as_of: str = ""                    # ISO time of the oldest scan in the current view
+    as_of_epoch: float | None = None
+    newest_epoch: float | None = None  # most recent scan in the current view
+    total: int = 0                     # directories listed (projects + expandable children)
+    cached: int = 0                    # of those, how many have a full scan cached
+    pending: int = 0                   # of those, how many are still placeholders
+    queued: int = 0                    # directories waiting for the background worker
+    scanning: bool = False             # worker is busy
+    current: str = ""                  # directory being scanned right now (relative)
+    full_rescan: FullRescanStatus = FullRescanStatus()
+
+
+_SCAN_LOCK = threading.Lock()
+_scan_queue: deque[str] = deque()
+_scan_queued: dict[str, bool] = {}        # path -> force flag, for everything in _scan_queue
+_scan_state: dict = {"current": "", "worker": None, "last_stale_check": 0.0}
+_full_rescan = FullRescanStatus()
+_full_rescan_remaining: set[str] = set()
+_scan_idle = threading.Event()
+_scan_idle.set()
+
+
+def _config_signature() -> str:
+    relevant = {k: SCAN_CONFIG.get(k) for k in ("scan_skip_dirs", "max_read_bytes")}
+    return hashlib.sha1(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+
+
+def project_fingerprint(project_dir: Path) -> str:
+    """Cheap staleness key for a directory: newest mtime + entry count.
+
+    Looks ``fingerprint_depth`` levels down (pruning scan_skip_dirs and .git),
+    plus the git files that change on commit/stage/fetch/push. An edit deeper
+    than the depth limit that doesn't touch git is not noticed until the next
+    explicit rescan — that is the price of not walking the tree.
+    """
+    depth_limit = int(SCAN_CONFIG.get("fingerprint_depth") or 0)
+    newest = 0.0
+    entries = 0
+    stack: list[tuple[Path, str, int]] = [(project_dir, "", 0)]
+    while stack:
+        current, rel, depth = stack.pop()
+        try:
+            newest = max(newest, current.stat().st_mtime)
+        except OSError:
+            continue
+        if depth >= depth_limit:
+            continue
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries += 1
+                    child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name == ".git" or is_scan_skipped_dir(child_rel, entry.name):
+                                continue
+                            stack.append((Path(entry.path), child_rel, depth + 1))
+                        else:
+                            newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    git_dir = project_dir / ".git"
+    if git_dir.is_dir():
+        candidates = [git_dir / name for name in GIT_FINGERPRINT_FILES]
+        for refs in ("refs/heads", "refs/remotes"):
+            for dirpath, _dirnames, filenames in os.walk(git_dir / refs):
+                candidates.append(Path(dirpath))
+                candidates.extend(Path(dirpath) / f for f in filenames)
+        for candidate in candidates:
+            try:
+                newest = max(newest, candidate.stat().st_mtime)
+            except OSError:
+                continue
+
+    return f"v{SCAN_SCHEMA_VERSION}:{newest:.6f}:{entries}:{_config_signature()}"
+
+
+def listed_directories() -> list[Path]:
+    """Every directory the dashboard shows: top-level projects, then children."""
+    dirs: list[Path] = []
+    for project_dir in sorted(get_top_level_directories(), key=lambda p: p.name.lower()):
+        dirs.append(project_dir)
+        if project_dir.name in EXPANDABLE_DIRS:
+            try:
+                children = sorted(project_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                children = []
+            dirs.extend(c for c in children if c.is_dir() and not c.name.startswith("."))
+    return dirs
+
+
+def scan_directory(project_dir: Path, force: bool = False) -> bool:
+    """Scan one directory into the cache if its fingerprint changed (or force).
+
+    Returns True when a scan actually ran. The fingerprint is taken *before*
+    scanning, so an edit made mid-scan leaves the row stale for next time.
+    """
+    fingerprint = project_fingerprint(project_dir)
+    if not force:
+        row = SCAN_CACHE.get(str(project_dir))
+        if row is not None and row.fingerprint == fingerprint:
+            return False
+    started = time.monotonic()
+    summary = build_project(project_dir)
+    issues = check_project_health(project_dir)
+    summary.children = []
+    SCAN_CACHE.put(
+        str(project_dir),
+        fingerprint,
+        scanned_at=time.time(),
+        scan_ms=(time.monotonic() - started) * 1000,
+        payload={
+            "summary": summary.model_dump(),
+            "issues": [issue.model_dump() for issue in issues],
+        },
+    )
+    return True
+
+
+def enqueue_scans(dirs: Iterable[Path], force: bool = False) -> int:
+    """Queue directories for the background worker; returns how many were added."""
+    added = 0
+    with _SCAN_LOCK:
+        for d in dirs:
+            key = str(d)
+            if key in _scan_queued:
+                _scan_queued[key] = _scan_queued[key] or force
+                continue
+            _scan_queue.append(key)
+            _scan_queued[key] = force
+            added += 1
+        _ensure_scan_worker_locked()
+    return added
+
+
+def request_stale_check(force: bool = False) -> bool:
+    """Ask the worker to compare fingerprints, at most once per TTL window."""
+    now = time.monotonic()
+    with _SCAN_LOCK:
+        last = _scan_state["last_stale_check"]
+        if not force and last and now - last < PROJECTS_CACHE_TTL_SECONDS:
+            return False
+        _scan_state["last_stale_check"] = now
+        if _STALE_CHECK_JOB not in _scan_queued:
+            _scan_queue.appendleft(_STALE_CHECK_JOB)
+            _scan_queued[_STALE_CHECK_JOB] = False
+        _ensure_scan_worker_locked()
+    return True
+
+
+def start_full_rescan() -> FullRescanStatus:
+    """Queue a forced rescan of every listed directory (no-op if one is running)."""
+    global _full_rescan
+    dirs = listed_directories()
+    with _SCAN_LOCK:
+        if _full_rescan.running:
+            return _full_rescan.model_copy()
+        _full_rescan = FullRescanStatus(running=True, started_at=time.time(), total=len(dirs))
+        _full_rescan_remaining.clear()
+        _full_rescan_remaining.update(str(d) for d in dirs)
+        if not dirs:
+            _full_rescan.running = False
+            _full_rescan.finished_at = time.time()
+    enqueue_scans(dirs, force=True)
+    return _full_rescan.model_copy()
+
+
+def _ensure_scan_worker_locked() -> None:
+    """Start the worker thread if there is work and none is running. Hold _SCAN_LOCK."""
+    worker = _scan_state["worker"]
+    if _scan_queue and (worker is None or not worker.is_alive()):
+        _scan_idle.clear()
+        worker = threading.Thread(target=_scan_worker_loop, name="scan-worker", daemon=True)
+        _scan_state["worker"] = worker
+        worker.start()
+
+
+def _scan_worker_loop() -> None:
+    while True:
+        with _SCAN_LOCK:
+            if not _scan_queue:
+                _scan_state["worker"] = None
+                _scan_state["current"] = ""
+                _scan_idle.set()
+                return
+            key = _scan_queue.popleft()
+            force = _scan_queued.pop(key, False)
+            _scan_state["current"] = key
+
+        if key == _STALE_CHECK_JOB:
+            _run_stale_check()
+            continue
+
+        path = Path(key)
+        try:
+            if path.is_dir():
+                scan_directory(path, force=force)
+        except Exception as exc:  # one broken project must not stop the worker
+            print(f"scan-worker: failed to scan {path}: {exc}", flush=True)
+        finally:
+            with _SCAN_LOCK:
+                if key in _full_rescan_remaining:
+                    _full_rescan_remaining.discard(key)
+                    _full_rescan.done += 1
+                    if not _full_rescan_remaining:
+                        _full_rescan.running = False
+                        _full_rescan.finished_at = time.time()
+
+
+def _run_stale_check() -> None:
+    """Queue every listed directory whose fingerprint differs from its cached row."""
+    try:
+        dirs = listed_directories()
+        rows = SCAN_CACHE.get_many([str(d) for d in dirs])
+        missing = [d for d in dirs if str(d) not in rows]
+        changed = []
+        for d in dirs:
+            row = rows.get(str(d))
+            if row is not None and row.fingerprint != project_fingerprint(d):
+                changed.append(d)
+        # Never-scanned directories first, so a cold cache fills in quickly.
+        enqueue_scans(missing + changed)
+    except Exception as exc:
+        print(f"scan-worker: stale check failed: {exc}", flush=True)
+
+
+def wait_for_scans(timeout: float = 60.0) -> bool:
+    """Block until the background worker is idle (used by tests and scripts)."""
+    return _scan_idle.wait(timeout)
+
+
+def _summary_from_row(project_dir: Path, row) -> ProjectSummary:
+    """Rebuild a cached ProjectSummary, refreshing the parts that go stale by clock.
+
+    Path/app_url are re-derived against the current ROOT_DIR, and the health
+    score is recomputed so commit age and port reachability are current.
+    """
+    summary = ProjectSummary(**row.payload["summary"])
+    summary.path = str(project_dir.relative_to(ROOT_DIR))
+    summary.app_url = APP_URL_HINTS.get(summary.path, "")
+    summary.scanned_at = row.scanned_at
+    summary.scan_pending = False
+    summary.children = []
+    summary.health_score, summary.health_signals = compute_health_score(
+        project_dir,
+        has_readme=summary.has_readme,
+        git_dirty=summary.git_dirty,
+        has_git=summary.has_git_repo,
+        last_commit_epoch=summary.last_commit_epoch,
+    )
+    return summary
+
+
+def _cached_view() -> tuple[list[ProjectSummary], dict[str, list[HealthIssue]], ScanStatus]:
+    """Assemble the dashboard from the cache without scanning anything."""
+    tops = sorted(get_top_level_directories(), key=lambda p: p.name.lower())
+    children_of: dict[str, list[Path]] = {}
+    all_dirs: list[Path] = []
+    for top in tops:
+        all_dirs.append(top)
+        if top.name in EXPANDABLE_DIRS:
+            try:
+                kids = sorted(top.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                kids = []
+            kids = [c for c in kids if c.is_dir() and not c.name.startswith(".")]
+            children_of[str(top)] = kids
+            all_dirs.extend(kids)
+
+    rows = SCAN_CACHE.get_many([str(d) for d in all_dirs])
+    issues: dict[str, list[HealthIssue]] = {}
+    scanned_times: list[float] = []
+
+    def entry_for(d: Path) -> ProjectSummary | None:
+        row = rows.get(str(d))
+        try:
+            if row is None:
+                summary = build_project_quick(d)
+                issues[summary.path] = check_project_health(d, include_git=False)
+            else:
+                summary = _summary_from_row(d, row)
+                issues[summary.path] = [HealthIssue(**i) for i in row.payload.get("issues", [])]
+                scanned_times.append(row.scanned_at)
+        except OSError:
+            return None  # vanished between listing and reading
+        return summary
+
+    projects: list[ProjectSummary] = []
+    for top in tops:
+        entry = entry_for(top)
+        if entry is None:
+            continue
+        if str(top) in children_of:
+            entry.children = [c for c in (entry_for(k) for k in children_of[str(top)]) if c is not None]
+        projects.append(entry)
+
+    with _SCAN_LOCK:
+        current = _scan_state["current"]
+        status = ScanStatus(
+            projects_root=str(ROOT_DIR),
+            total=len(all_dirs),
+            cached=len(scanned_times),
+            pending=len(all_dirs) - len(scanned_times),
+            queued=len([k for k in _scan_queue if k != _STALE_CHECK_JOB]),
+            scanning=_scan_state["worker"] is not None,
+            current=_relative_or_blank(current),
+            full_rescan=_full_rescan.model_copy(),
+        )
+    if scanned_times:
+        status.as_of_epoch = min(scanned_times)
+        status.newest_epoch = max(scanned_times)
+        status.as_of = datetime.fromtimestamp(status.as_of_epoch, tz=timezone.utc).isoformat()
+    return projects, issues, status
+
+
+def _relative_or_blank(path_str: str) -> str:
+    if not path_str or path_str == _STALE_CHECK_JOB:
+        return ""
+    try:
+        return str(Path(path_str).relative_to(ROOT_DIR))
+    except ValueError:
+        return path_str
+
+
 @app.get("/api/projects", response_model=list[ProjectSummary])
 def list_projects() -> list[ProjectSummary]:
-    # Serve the cached payload while it's still fresh; building it is an
-    # expensive sequence of blocking subprocess/IO calls per project.
-    cached = _projects_cache["data"]
-    if cached is not None and (
-        time.monotonic() - _projects_cache["built_at"] < PROJECTS_CACHE_TTL_SECONDS
-    ):
-        return cached
+    """Projects as of their last scan; never blocks on a scan.
 
-    projects = _build_projects()
-    _projects_cache["data"] = projects
-    _projects_cache["built_at"] = time.monotonic()
+    Also nudges the background worker to look for directories whose
+    fingerprint changed (throttled to once per PROJECTS_CACHE_TTL seconds).
+    """
+    projects, _issues, _status = _cached_view()
+    request_stale_check()
     return projects
+
+
+@app.get("/api/scan-status", response_model=ScanStatus)
+def scan_status() -> ScanStatus:
+    """How fresh the cached view is and what the background worker is doing."""
+    _projects, _issues, status = _cached_view()
+    if status.pending and not status.scanning:
+        # Directories that appeared since the last check: go look (throttled).
+        request_stale_check()
+    return status
+
+
+@app.post("/api/projects/rescan", response_model=ScanStatus)
+def rescan_all_projects() -> ScanStatus:
+    """Start a forced background rescan of every project; poll /api/scan-status."""
+    start_full_rescan()
+    return scan_status()
+
+
+@app.post("/api/projects/rescan/{project_path:path}", response_model=ProjectSummary)
+def rescan_project(project_path: str) -> ProjectSummary:
+    """Rescan one project now (synchronously) and return its fresh summary."""
+    target = _resolve_project_dir(project_path)
+    if target not in listed_directories():
+        raise HTTPException(status_code=404, detail="Not a listed project")
+    scan_directory(target, force=True)
+    row = SCAN_CACHE.get(str(target))
+    if row is None:
+        raise HTTPException(status_code=500, detail="Scan did not produce a result")
+    summary = _summary_from_row(target, row)
+    if target.name in EXPANDABLE_DIRS:
+        projects, _issues, _status = _cached_view()
+        summary.children = next((p.children for p in projects if p.path == summary.path), [])
+    return summary
 
 
 @app.post("/api/projects/refresh", response_model=list[ProjectSummary])
 def refresh_projects() -> list[ProjectSummary]:
-    """Drop the cache and rebuild immediately — for use after a known change."""
-    _invalidate_projects_cache()
+    """Kept for older clients: starts a full background rescan, returns the cached view."""
+    start_full_rescan()
     return list_projects()
 
 
@@ -2384,8 +2875,10 @@ def get_dep_graph() -> DepGraph:
                 fpath = Path(dirpath) / fname
                 if fpath.suffix.lower() not in _DEP_SOURCE_EXTS and fname not in _DEP_MANIFEST_NAMES:
                     continue
+                if file_exceeds_read_cap(fpath):
+                    continue
                 try:
-                    content = fpath.read_text(encoding="utf-8", errors="ignore")
+                    content = read_text_capped(fpath)
                 except OSError:
                     continue
                 rel = str(fpath.relative_to(project))

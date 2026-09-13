@@ -908,6 +908,53 @@ function loadStoredFilters() {
     }
 }
 
+// ── Scan status ──────────────────────────────────────────────────────────────
+// The backend serves projects from its scan cache immediately and refreshes
+// changed directories in the background. This line says how old the view is
+// and what the scanner is doing, so a full rescan is never invisible.
+const SCAN_POLL_MS = 2000;
+
+function ScanStatusLine({ status, onRescanAll }) {
+    const [, setTick] = useState(0);
+    // Re-render every 30s so "as of 3m ago" keeps moving.
+    useEffect(() => {
+        const t = setInterval(() => setTick((n) => n + 1), 30000);
+        return () => clearInterval(t);
+    }, []);
+
+    if (!status) return null;
+    const full = status.full_rescan || {};
+    let activity = '';
+    if (full.running) {
+        activity = `Rescanning ${full.done}/${full.total}`;
+    } else if (status.scanning) {
+        activity = status.pending > 0
+            ? `Scanning ${status.total - status.pending}/${status.total}`
+            : 'Checking for changes';
+    }
+    const asOf = status.as_of_epoch
+        ? `as of ${formatRelativeAge(Date.now() / 1000 - status.as_of_epoch)}`
+        : 'not scanned yet';
+
+    return (
+        <div className="scan-status" role="status" aria-live="polite">
+            <span className="scan-status-text" title={status.as_of ? `Oldest scan in view: ${new Date(status.as_of).toLocaleString()}` : ''}>
+                Scan {asOf}
+                {activity && <span className="scan-status-activity">{activity}{status.current ? ` · ${status.current}` : ''}</span>}
+            </span>
+            <button
+                className="action-btn"
+                type="button"
+                onClick={onRescanAll}
+                disabled={Boolean(full.running)}
+                title="Rescan every project from disk in the background"
+            >
+                {full.running ? '⟳ Rescanning…' : '⟳ Rescan all'}
+            </button>
+        </div>
+    );
+}
+
 function ErrorState({ heading = 'Something went wrong', message, onRetry }) {
     return (
         <div className="empty-state empty-state--error">
@@ -1923,12 +1970,23 @@ function WorkspaceDocsButton({ project }) {
     );
 }
 
-function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeMatch = null, query = '', milestoneProgress = null, onMilestoneChange }) {
+function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeMatch = null, query = '', milestoneProgress = null, onMilestoneChange, onRescan }) {
     const readmeHref = project.readme_url || (project.has_readme
         ? `${API_BASE}/api/readme/${encodeProjectPath(project.path)}`
         : '');
 
     const [pathCopied, setPathCopied] = useState(false);
+    const [rescanning, setRescanning] = useState(false);
+
+    const rescan = async () => {
+        if (!onRescan || rescanning) return;
+        setRescanning(true);
+        try {
+            await onRescan(project.path);
+        } finally {
+            setRescanning(false);
+        }
+    };
 
     const copyPath = async () => {
         try {
@@ -1980,7 +2038,9 @@ function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeM
                 <div className="tag-group">
                     <GitTags project={project} />
                     <HealthBadge issues={healthIssues} />
-                    <HealthRing score={project.health_score} signals={project.health_signals} />
+                    {project.scan_pending
+                        ? <span className="scan-pending-tag" title="Only a quick look so far; the full scan is running in the background">Scanning…</span>
+                        : <HealthRing score={project.health_score} signals={project.health_signals} />}
                 </div>
             </div>
             <p>{project.summary}</p>
@@ -2002,14 +2062,17 @@ function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeM
             <div className="resource-usage" aria-label="Resource usage">
                 <span
                     className={`resource-metric${isBloated ? ' resource-metric--alert' : ''}`}
-                    title={isBloated ? 'Large on-disk footprint — possibly bloated' : 'Total on-disk size'}
+                    title={`${isBloated ? 'Large on-disk footprint — possibly bloated' : 'Total on-disk size'}${
+                        project.skipped_dirs && project.skipped_dirs.length > 0
+                            ? ` (excludes ${project.skipped_dirs.slice(0, 5).join(', ')}${project.skipped_dirs.length > 5 ? ', …' : ''})`
+                            : ''}`}
                 >
                     <span className="resource-icon" aria-hidden="true">💾</span>
-                    {formatBytes(project.disk_bytes)}
+                    {project.scan_pending ? '…' : formatBytes(project.disk_bytes)}
                 </span>
                 <span className="resource-metric" title="Number of files in the project tree">
                     <span className="resource-icon" aria-hidden="true">🗂</span>
-                    {formatCount(project.file_count)}
+                    {project.scan_pending ? '…' : formatCount(project.file_count)}
                 </span>
                 <span
                     className={`resource-metric${isStale ? ' resource-metric--alert' : ''}`}
@@ -2049,6 +2112,19 @@ function ProjectCard({ project, onOpenRuns, healthIssues, cardIndex = 0, readmeM
                 >
                     ⚖ Compare
                 </button>
+                {onRescan && (
+                    <button
+                        className="action-btn"
+                        type="button"
+                        onClick={rescan}
+                        disabled={rescanning}
+                        title={project.scanned_at
+                            ? `Scanned ${formatRelativeAge(Date.now() / 1000 - project.scanned_at)} — rescan this project now`
+                            : 'Scan this project now'}
+                    >
+                        {rescanning ? '⟳ Rescanning…' : '⟳ Rescan'}
+                    </button>
+                )}
                 <WorkspaceDocsButton project={project} />
                 <ProjectMilestones project={project} progress={milestoneProgress} onMutate={onMilestoneChange} />
                 <ProjectNotes project={project} />
@@ -2302,7 +2378,7 @@ function GroupRulesModal({ rules, busy, error, onAdd, onUpdate, onDelete, onMove
     );
 }
 
-function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMatches = {}, query = '', milestoneProgress = {}, onMilestoneChange }) {
+function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMatches = {}, query = '', milestoneProgress = {}, onMilestoneChange, onRescan }) {
     const [open, setOpen] = useState(true);
     return (
         <section className="project-group">
@@ -2314,7 +2390,7 @@ function ProjectGroup({ project, onOpenRuns, healthMap, baseIndex = 0, readmeMat
             {open && (
                 <div className="group-grid">
                     {project.children.map((child, j) => (
-                        <ProjectCard key={child.name} project={child} onOpenRuns={onOpenRuns} healthIssues={healthMap[child.path]} cardIndex={baseIndex + j} readmeMatch={readmeMatches[child.path]} query={query} milestoneProgress={milestoneProgress[child.path] ?? null} onMilestoneChange={onMilestoneChange} />
+                        <ProjectCard key={child.name} project={child} onOpenRuns={onOpenRuns} healthIssues={healthMap[child.path]} cardIndex={baseIndex + j} readmeMatch={readmeMatches[child.path]} query={query} milestoneProgress={milestoneProgress[child.path] ?? null} onMilestoneChange={onMilestoneChange} onRescan={onRescan} />
                     ))}
                 </div>
             )}
@@ -3199,6 +3275,7 @@ function App() {
     const [projectsRetryKey, setProjectsRetryKey] = useState(0);
     const [runsRetryKey, setRunsRetryKey] = useState(0);
     const [activityRetryKey, setActivityRetryKey] = useState(0);
+    const [scanStatus, setScanStatus] = useState(null);
 
     const filtersAtDefault =
         query === DEFAULT_FILTERS.query &&
@@ -3433,6 +3510,120 @@ function App() {
 
         return () => controller.abort();
     }, [projectsRetryKey]);
+
+    // Re-fetch projects + health issues without the skeleton, for when the
+    // background scanner has produced newer results.
+    const reloadProjectsQuietly = useCallback(async () => {
+        try {
+            const [projRes, healthRes] = await Promise.all([
+                fetch(`${API_BASE}/api/projects`),
+                fetch(`${API_BASE}/api/projects/health`),
+            ]);
+            if (projRes.ok) setProjects(await projRes.json());
+            if (healthRes.ok) {
+                const map = {};
+                for (const item of await healthRes.json()) map[item.path] = item.issues;
+                setHealthMap(map);
+            }
+        } catch {
+            // Keep showing the current view; the next poll will try again.
+        }
+    }, []);
+
+    const loadScanStatus = useCallback(async () => {
+        try {
+            const res = await fetch(`${API_BASE}/api/scan-status`);
+            if (!res.ok) return null;
+            const data = await res.json();
+            setScanStatus(data);
+            return data;
+        } catch {
+            return null;
+        }
+    }, []);
+
+    // What the current view already reflects: how many entries carry a full
+    // scan, and the newest scan time. Compared against /api/scan-status to
+    // decide when a quiet reload would show something new.
+    const viewScan = useRef({ cached: 0, newest: null });
+    useEffect(() => {
+        let cached = 0;
+        let newest = null;
+        for (const p of projects) {
+            for (const entry of [p, ...(p.children || [])]) {
+                if (entry.scanned_at) {
+                    cached += 1;
+                    newest = newest === null ? entry.scanned_at : Math.max(newest, entry.scanned_at);
+                }
+            }
+        }
+        viewScan.current = { cached, newest };
+    }, [projects]);
+
+    // Poll scan status while the scanner is busy or placeholders remain, and
+    // reload quietly whenever the backend has newer results than the view.
+    const [scanPollKey, setScanPollKey] = useState(0);
+    useEffect(() => {
+        if (loading || error) return undefined;
+        let cancelled = false;
+        let timer = null;
+
+        async function tick() {
+            const status = await loadScanStatus();
+            if (cancelled || !status) return;
+            const view = viewScan.current;
+            if (status.cached !== view.cached || (status.newest_epoch ?? null) !== view.newest) {
+                await reloadProjectsQuietly();
+            }
+            if (cancelled) return;
+            const busy = status.scanning || Boolean(status.full_rescan && status.full_rescan.running);
+            if (busy || status.pending > 0) {
+                timer = setTimeout(tick, SCAN_POLL_MS);
+            }
+        }
+
+        tick();
+        return () => {
+            cancelled = true;
+            if (timer) clearTimeout(timer);
+        };
+    }, [loading, error, scanPollKey, loadScanStatus, reloadProjectsQuietly]);
+
+    const rescanAll = useCallback(async () => {
+        try {
+            const res = await fetch(`${API_BASE}/api/projects/rescan`, { method: 'POST' });
+            if (res.ok) setScanStatus(await res.json());
+        } catch {
+            // Status line stays as it was; the button can be pressed again.
+        }
+        // Restart the polling loop so progress shows up right away.
+        setScanPollKey((k) => k + 1);
+    }, []);
+
+    // Rescan one project synchronously and swap its fresh summary into place.
+    const rescanProject = useCallback(async (path) => {
+        try {
+            const res = await fetch(`${API_BASE}/api/projects/rescan/${encodeProjectPath(path)}`, { method: 'POST' });
+            if (!res.ok) return;
+            const fresh = await res.json();
+            setProjects((prev) => prev.map((p) => {
+                if (p.path === path) return { ...fresh, children: fresh.children?.length ? fresh.children : p.children };
+                if (p.children && p.children.some((c) => c.path === path)) {
+                    return { ...p, children: p.children.map((c) => (c.path === path ? fresh : c)) };
+                }
+                return p;
+            }));
+            const healthRes = await fetch(`${API_BASE}/api/projects/health`);
+            if (healthRes.ok) {
+                const map = {};
+                for (const item of await healthRes.json()) map[item.path] = item.issues;
+                setHealthMap(map);
+            }
+            loadScanStatus();
+        } catch {
+            // Leave the card as it was.
+        }
+    }, [loadScanStatus]);
 
     useEffect(() => {
         if (route !== RUNS_HASH) return;
@@ -3727,24 +3918,8 @@ function App() {
                         <strong>{stats.withGit}</strong>
                     </div>
                 </div>
+                <ScanStatusLine status={scanStatus} onRescanAll={rescanAll} />
                 <div className="card-actions hero-actions">
-                    <button
-                        className="action-btn"
-                        type="button"
-                        onClick={async () => {
-                            // Clear the server-side cache so the re-fetch reflects
-                            // current on-disk state, then reload the dashboard.
-                            try {
-                                await fetch(`${API_BASE}/api/projects/refresh`, { method: 'POST' });
-                            } catch {
-                                // Non-critical — fall through to a normal reload.
-                            }
-                            setProjectsRetryKey((k) => k + 1);
-                        }}
-                        title="Re-scan projects from disk (bypasses the cache)"
-                    >
-                        ⟳ Refresh
-                    </button>
                     <button
                         className="action-btn"
                         type="button"
@@ -3858,12 +4033,13 @@ function App() {
                                     query={query}
                                     milestoneProgress={milestoneProgress}
                                     onMilestoneChange={loadMilestoneProgress}
+                                    onRescan={rescanProject}
                                 />
                             ))
                             : filteredProjects.map((project, i) =>
                                 project.children && project.children.length > 0
-                                    ? <ProjectGroup key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthMap={healthMap} baseIndex={i} readmeMatches={readmeMatches} query={query} milestoneProgress={milestoneProgress} onMilestoneChange={loadMilestoneProgress} />
-                                    : <ProjectCard key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthIssues={healthMap[project.path]} cardIndex={i} readmeMatch={readmeMatches[project.path]} query={query} milestoneProgress={milestoneProgress[project.path] ?? null} onMilestoneChange={loadMilestoneProgress} />
+                                    ? <ProjectGroup key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthMap={healthMap} baseIndex={i} readmeMatches={readmeMatches} query={query} milestoneProgress={milestoneProgress} onMilestoneChange={loadMilestoneProgress} onRescan={rescanProject} />
+                                    : <ProjectCard key={project.name} project={project} onOpenRuns={() => { window.location.hash = RUNS_HASH; }} healthIssues={healthMap[project.path]} cardIndex={i} readmeMatch={readmeMatches[project.path]} query={query} milestoneProgress={milestoneProgress[project.path] ?? null} onMilestoneChange={loadMilestoneProgress} onRescan={rescanProject} />
                             )}
                     </main>
                 </div>

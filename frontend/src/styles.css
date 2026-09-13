@@ -2674,3 +2674,39 @@ h1 {
         animation: none;
     }
 }
+
+/* ── Scan status (incremental scan cache) ────────────────────────────────── */
+.scan-status {
+    margin-top: 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem 0.9rem;
+}
+
+.scan-status-text {
+    color: var(--muted);
+    font-size: 0.85rem;
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.scan-status-activity {
+    color: var(--accent);
+    overflow-wrap: anywhere;
+}
+
+.scan-pending-tag {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    padding: 0.16rem 0.5rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--muted);
+    border: 1px dashed var(--card-border);
+    white-space: nowrap;
+}

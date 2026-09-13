@@ -113,11 +113,35 @@ Hidden dirs (starting with `.`) and this app's own checkout are always
 skipped regardless of config. Set `SCAN_CONFIG_FILE` to use a different config file. A missing or malformed file falls back to safe
 defaults. `GET /api/scan-config` returns the active config (re-read on each call).
 
+## Scan cache
+
+Scanning every project (tree walk plus several `git` calls each) is too slow to do per page
+load, so results live in a SQLite cache (`backend/.scan_cache.sqlite3`, override with
+`SCAN_CACHE_DB`), one row per directory with an mtime fingerprint:
+
+- `GET /api/projects` always answers from the cache. Directories never scanned appear as
+  quick placeholders (`scan_pending: true`, no health score) until the background worker
+  reaches them.
+- Each read asks the worker (at most every `PROJECTS_CACHE_TTL` seconds, default 30) to
+  compare fingerprints and rescan only directories that changed. The fingerprint looks
+  `fingerprint_depth` levels deep plus git's HEAD/index/refs; deeper edits need a rescan.
+- **Rescan all** in the header starts a forced background rescan with visible progress;
+  **Rescan** on a card rescans that one project immediately.
+- The header shows how old the view is ("Scan as of 5m ago") and what the scanner is doing.
+
+`scan_skip_dirs` (default `node_modules`, `.venv`, `venv`, `dist`, `__pycache__`,
+`.git/objects`) are not walked, so project sizes exclude them; `max_read_bytes` caps
+how much of any file is read.
+
 ## API
 
 - `GET /api/health`: service health
 - `GET /api/scan-config`: active scan/ignore configuration
-- `GET /api/projects`: list of top-level folders with summary and git repo flag
+- `GET /api/projects`: list of top-level folders with summary and git repo flag (served from the scan cache)
+- `GET /api/projects/health`: categorised README / deps / git issues per project (from the scan cache)
+- `GET /api/scan-status`: cache freshness ("as of"), placeholder count, worker and full-rescan progress
+- `POST /api/projects/rescan`: start a full background rescan
+- `POST /api/projects/rescan/{project_path}`: rescan one project now and return it
 - `GET /api/readme/{project_path}`: raw README content for a project
 - `GET /api/search-readmes?q=…`: search README *content* across all projects (returns per-project match count + first-line snippet)
 - `POST /api/run-service?project_path=…&service=backend|frontend`: launch a project's dev service (quick-start buttons)

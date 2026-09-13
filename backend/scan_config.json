@@ -26,6 +26,15 @@
   ],
   "_ignore_globs_help": "fnmatch-style glob patterns; any top-level directory whose name matches is skipped.",
 
+  "scan_skip_dirs": ["node_modules", ".venv", "venv", "dist", "__pycache__", ".git/objects"],
+  "_scan_skip_dirs_help": "Directories the per-project scan does not descend into (size, file count, staleness fingerprint). A bare name matches anywhere; an entry with '/' matches a path suffix, so '.git/objects' skips only the git object store. Project sizes shown in the UI exclude these.",
+
+  "max_read_bytes": 2000000,
+  "_max_read_bytes_help": "Files larger than this are never read for content (README summaries, manifests, dependency-graph scans); at most this many bytes are read from any file.",
+
+  "fingerprint_depth": 3,
+  "_fingerprint_depth_help": "How many directory levels below each project the cheap staleness check inspects. Edits deeper than this are picked up by the Rescan buttons.",
+
   "walk_skip_dirs": [],
   "_walk_skip_dirs_help": "Extra directory names to prune during deep tree walks (activity feed, file tree, manifest collection), added on top of the built-in defaults."
 }
