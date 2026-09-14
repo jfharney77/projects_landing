@@ -154,6 +154,23 @@ Hover a cell for the detail (e.g. which `.env` files are committed). Flags are r
 every read from cached facts, so threshold changes need no rescan. The health score is still
 shown; hover it (in the table or on a card) to see its weighted components.
 
+## Scanned content is untrusted
+
+Several workspace projects are agent/security experiments whose READMEs contain deliberately
+adversarial text, so everything read out of scanned files is treated as hostile:
+
+- Card summaries, run summaries, and README search snippets are stripped of markup (script,
+  style, iframe blocks and all tags), control/bidi characters, and capped in length on the
+  backend. The frontend renders them as React text only; a test fails if `dangerouslySetInnerHTML`,
+  `innerHTML`, `eval` or similar appears in `frontend/src`.
+- `GET /api/readme/...` (the card's README link) serves `text/plain` with `nosniff` and a
+  `sandbox` Content-Security-Policy, so the browser neither renders nor runs it.
+- `POST /api/generate-readme` fences the file tree and manifests in `<untrusted_project_data>`
+  blocks the content cannot close, tells the model that text inside is data rather than
+  instructions, and caps the data size. The draft is returned for review, never auto-saved.
+- `backend/test_untrusted_readme.py` runs all of this against `tests/fixtures/workspace/evil_readme`,
+  whose README holds a `<script>` tag and an instruction-shaped string.
+
 ## API
 
 - `GET /api/health`: service health
