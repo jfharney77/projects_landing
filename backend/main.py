@@ -159,9 +159,32 @@ class ProjectSummary(BaseModel):
     health_score: int = 0           # 0–100 weighted health score (see compute_health_score)
     health_signals: list["HealthSignal"] = []  # per-signal breakdown behind the score
     skipped_dirs: list[str] = []    # scan_skip_dirs found (and not walked) inside the project
+    # Raw facts behind the risk flags (filled by the full scan).
+    uncommitted_count: int = 0             # `git status --porcelain` lines
+    unpushed_commits: int | None = None    # commits ahead of upstream; None = no upstream
+    env_files: list[str] = []              # .env / .env.* files present in the tree
+    env_files_tracked: list[str] = []      # of those, the ones committed to git
+    has_tests: bool = False
+    has_ci: bool = False
+    large_files: list["LargeFile"] = []    # files >= large_file_bytes
+    risk_flags: list["RiskFlag"] = []      # derived on read; see compute_risk_flags
     scanned_at: float | None = None  # when the full scan behind this entry finished (unix ts)
     scan_pending: bool = False       # True while only a quick placeholder is available
     children: list["ProjectSummary"] = []
+
+
+class LargeFile(BaseModel):
+    path: str    # relative to the project
+    bytes: int
+
+
+class RiskFlag(BaseModel):
+    """One named, actionable problem with a project (shown in the attention table)."""
+    key: str        # 'no_git' | 'uncommitted' | 'unpushed' | 'env_file' | 'no_readme' |
+                    # 'no_tests' | 'no_ci' | 'stale_commit' | 'large_file'
+    label: str      # short column label
+    detail: str     # what exactly is wrong, e.g. "2 files committed: .env, api/.env"
+    severity: str   # 'high' | 'medium' | 'low'
 
 
 class HealthSignal(BaseModel):
@@ -358,6 +381,10 @@ DEFAULT_SCAN_CONFIG = {
     # How many directory levels below a project the staleness fingerprint looks
     # at. Deeper edits are picked up by an explicit rescan.
     "fingerprint_depth": 3,
+    # Risk flags: files at least this big are flagged (default 100 MB) …
+    "large_file_bytes": 100_000_000,
+    # … and a last commit older than this many months is flagged.
+    "stale_commit_months": 6,
 }
 
 
@@ -521,15 +548,55 @@ def is_scan_skipped_dir(rel_posix: str, name: str) -> bool:
     return False
 
 
+# .env variants that are templates, not secrets.
+ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".defaults")
+TEST_DIR_NAMES = {"tests", "test", "__tests__", "spec", "specs"}
+TEST_FILE_PATTERNS = (
+    "test_*.py", "*_test.py", "conftest.py", "*_test.go", "*.test.js", "*.test.jsx",
+    "*.test.ts", "*.test.tsx", "*.spec.js", "*.spec.jsx", "*.spec.ts", "*.spec.tsx", "*_spec.rb",
+)
+CI_MARKERS = (
+    ".gitlab-ci.yml", ".travis.yml", "Jenkinsfile", "azure-pipelines.yml",
+    "bitbucket-pipelines.yml", ".circleci/config.yml", ".drone.yml",
+)
+
+
+def is_env_file(name: str) -> bool:
+    if name == ".env":
+        return True
+    return name.startswith(".env.") and not name.endswith(ENV_TEMPLATE_SUFFIXES)
+
+
+def is_test_file(name: str) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in TEST_FILE_PATTERNS)
+
+
+def detect_ci(project_dir: Path) -> bool:
+    """True when the project has a CI config at one of the usual locations."""
+    if any((project_dir / marker).is_file() for marker in CI_MARKERS):
+        return True
+    workflows = project_dir / ".github" / "workflows"
+    try:
+        return workflows.is_dir() and any(
+            f.suffix in (".yml", ".yaml") for f in workflows.iterdir() if f.is_file()
+        )
+    except OSError:
+        return False
+
+
 @dataclass
 class ProjectWalk:
     disk_bytes: int = 0
     file_count: int = 0
     skipped_dirs: list[str] = field(default_factory=list)  # relative paths not walked
+    env_files: list[str] = field(default_factory=list)
+    has_tests: bool = False
+    large_files: list[tuple[str, int]] = field(default_factory=list)
 
 
 def walk_project(project_dir: Path) -> ProjectWalk:
-    """Walk a project tree once, collecting size and file counts.
+    """Walk a project tree once: size, file count, and the file-based risk facts
+    (.env files, test files/dirs, files over ``large_file_bytes``).
 
     Directories in ``scan_skip_dirs`` (node_modules, virtualenvs, build output,
     the git object store) are not descended into: on a large workspace they are
@@ -538,6 +605,7 @@ def walk_project(project_dir: Path) -> ProjectWalk:
     Symlinks are not followed, and unreadable entries are skipped.
     """
     walk = ProjectWalk()
+    large_threshold = int(SCAN_CONFIG.get("large_file_bytes") or 0)
     stack: list[tuple[Path, str]] = [(project_dir, "")]
     while stack:
         current, rel = stack.pop()
@@ -546,19 +614,33 @@ def walk_project(project_dir: Path) -> ProjectWalk:
                 for entry in it:
                     try:
                         child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                        in_git_dir = child_rel == ".git" or child_rel.startswith(".git/")
                         if entry.is_dir(follow_symlinks=False):
                             if is_scan_skipped_dir(child_rel, entry.name):
                                 walk.skipped_dirs.append(child_rel)
                                 continue
+                            if not in_git_dir and entry.name in TEST_DIR_NAMES:
+                                walk.has_tests = True
                             stack.append((Path(entry.path), child_rel))
                         elif entry.is_file(follow_symlinks=False):
-                            walk.disk_bytes += entry.stat(follow_symlinks=False).st_size
+                            size = entry.stat(follow_symlinks=False).st_size
+                            walk.disk_bytes += size
                             walk.file_count += 1
+                            if size >= large_threshold > 0:
+                                walk.large_files.append((child_rel, size))
+                            if in_git_dir:
+                                continue
+                            if is_env_file(entry.name):
+                                walk.env_files.append(child_rel)
+                            if not walk.has_tests and is_test_file(entry.name):
+                                walk.has_tests = True
                     except OSError:
                         continue
         except OSError:
             continue
     walk.skipped_dirs.sort()
+    walk.env_files.sort()
+    walk.large_files.sort(key=lambda item: -item[1])
     return walk
 
 
@@ -1006,37 +1088,29 @@ def check_project_health(project_dir: Path, include_git: bool = True) -> list[He
     elif "index.html" in entries and "package.json" not in entries:
         pass  # static HTML — no package.json expected
 
-    # Uncommitted git changes
-    if include_git and (project_dir / ".git").exists() and shutil.which("git"):
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(project_dir), "status", "--porcelain"],
-                capture_output=True, text=True, timeout=5, env=GIT_ENV,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                lines = result.stdout.strip().splitlines()
-                issues.append(HealthIssue(
-                    level="warning",
-                    message=f"{len(lines)} uncommitted change{'s' if len(lines) != 1 else ''}",
-                    category="git",
-                ))
-            # Commits made locally but not pushed to the tracked upstream branch.
-            ahead = subprocess.run(
-                ["git", "-C", str(project_dir), "rev-list", "--count", "@{upstream}..HEAD"],
-                capture_output=True, text=True, timeout=5, env=GIT_ENV,
-            )
-            if ahead.returncode == 0:
-                n = ahead.stdout.strip()
-                if n.isdigit() and int(n) > 0:
-                    count = int(n)
-                    issues.append(HealthIssue(
-                        level="warning",
-                        message=f"{count} unpushed commit{'s' if count != 1 else ''}",
-                        category="git",
-                    ))
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+    # Uncommitted changes / unpushed commits.
+    if include_git and (project_dir / ".git").exists():
+        issues.extend(git_health_issues(
+            git_uncommitted_count(project_dir), git_unpushed_commits(project_dir)
+        ))
 
+    return issues
+
+
+def git_health_issues(uncommitted: int, unpushed: int | None) -> list[HealthIssue]:
+    issues: list[HealthIssue] = []
+    if uncommitted:
+        issues.append(HealthIssue(
+            level="warning",
+            message=f"{uncommitted} uncommitted change{'s' if uncommitted != 1 else ''}",
+            category="git",
+        ))
+    if unpushed:
+        issues.append(HealthIssue(
+            level="warning",
+            message=f"{unpushed} unpushed commit{'s' if unpushed != 1 else ''}",
+            category="git",
+        ))
     return issues
 
 
@@ -2233,6 +2307,131 @@ def git_first_commit_epoch(project_dir: Path) -> float | None:
         return None
 
 
+def git_uncommitted_count(project_dir: Path) -> int:
+    """Number of `git status --porcelain` entries (0 when clean or not a repo)."""
+    if not (project_dir / ".git").exists() or not shutil.which("git"):
+        return 0
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project_dir), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5, env=GIT_ENV,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return 0
+    if result.returncode != 0:
+        return 0
+    return len([line for line in result.stdout.splitlines() if line.strip()])
+
+
+def git_unpushed_commits(project_dir: Path) -> int | None:
+    """Commits on HEAD not on its upstream; None when there is no upstream."""
+    if not (project_dir / ".git").exists() or not shutil.which("git"):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-list", "--count", "@{upstream}..HEAD"],
+            capture_output=True, text=True, timeout=5, env=GIT_ENV,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    out = result.stdout.strip()
+    if result.returncode != 0 or not out.isdigit():
+        return None
+    return int(out)
+
+
+def git_tracked_env_files(project_dir: Path) -> list[str]:
+    """.env files that are committed (tracked) in the project's repo."""
+    if not (project_dir / ".git").exists() or not shutil.which("git"):
+        return []
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project_dir), "ls-files", "-z"],
+            capture_output=True, text=True, timeout=10, env=GIT_ENV,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    return sorted(
+        path for path in result.stdout.split("\0")
+        if path and is_env_file(path.rsplit("/", 1)[-1])
+    )
+
+
+def _format_bytes(n: int) -> str:
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{n} B"
+
+
+def _list_preview(items: list[str], limit: int = 3) -> str:
+    shown = ", ".join(items[:limit])
+    return shown + (f" +{len(items) - limit} more" if len(items) > limit else "")
+
+
+def compute_risk_flags(summary: "ProjectSummary", now: float | None = None) -> list[RiskFlag]:
+    """Named, actionable flags for one fully scanned project.
+
+    Derived from the cached facts on every read, so the "last commit older
+    than N months" flag moves with the clock without a rescan.
+    """
+    now = datetime.now(tz=timezone.utc).timestamp() if now is None else now
+    flags: list[RiskFlag] = []
+
+    if not summary.has_git_repo:
+        flags.append(RiskFlag(key="no_git", label="No git", severity="high",
+                              detail="Not a git repository; nothing is versioned or backed up."))
+    else:
+        if summary.uncommitted_count:
+            n = summary.uncommitted_count
+            flags.append(RiskFlag(key="uncommitted", label="Uncommitted", severity="medium",
+                                  detail=f"{n} uncommitted change{'s' if n != 1 else ''}"))
+        if summary.unpushed_commits:
+            n = summary.unpushed_commits
+            flags.append(RiskFlag(key="unpushed", label="Unpushed", severity="medium",
+                                  detail=f"{n} commit{'s' if n != 1 else ''} not pushed to upstream"))
+        elif summary.unpushed_commits is None and summary.last_commit_epoch is not None:
+            flags.append(RiskFlag(key="unpushed", label="Unpushed", severity="medium",
+                                  detail="No upstream branch; commits exist only on this machine"
+                                  if not summary.git_remote_url else "Branch has no upstream to push to"))
+
+    if summary.env_files_tracked:
+        flags.append(RiskFlag(key="env_file", label=".env", severity="high",
+                              detail=f".env committed to git: {_list_preview(summary.env_files_tracked)}"))
+    elif summary.env_files:
+        flags.append(RiskFlag(key="env_file", label=".env", severity="medium",
+                              detail=f".env present (not committed): {_list_preview(summary.env_files)}"))
+
+    if not summary.has_readme:
+        flags.append(RiskFlag(key="no_readme", label="No README", severity="medium",
+                              detail="No README.md / README at the project root"))
+    if not summary.has_tests:
+        flags.append(RiskFlag(key="no_tests", label="No tests", severity="low",
+                              detail="No test files or test directories found"))
+    if not summary.has_ci:
+        flags.append(RiskFlag(key="no_ci", label="No CI", severity="low",
+                              detail="No GitHub Actions, GitLab CI, or other CI config"))
+
+    months = int(SCAN_CONFIG.get("stale_commit_months") or 0)
+    if months and summary.last_commit_epoch is not None:
+        age_days = (now - summary.last_commit_epoch) / 86400
+        if age_days > months * 30.44:
+            flags.append(RiskFlag(key="stale_commit", label="Stale", severity="low",
+                                  detail=f"Last commit {round(age_days / 30.44)} months ago (limit {months})"))
+
+    if summary.large_files:
+        biggest = [f"{f.path} ({_format_bytes(f.bytes)})" for f in summary.large_files]
+        threshold = _format_bytes(int(SCAN_CONFIG.get("large_file_bytes") or 0))
+        flags.append(RiskFlag(key="large_file", label="Large files", severity="medium",
+                              detail=f"{len(biggest)} file{'s' if len(biggest) != 1 else ''} over {threshold}: "
+                                     f"{_list_preview(biggest)}"))
+    return flags
+
+
 def project_known_ports(project_dir: Path) -> list[int]:
     """Return any configured service ports for a project (backend + frontend)."""
     name = project_dir.name
@@ -2335,14 +2534,15 @@ def build_project(project_dir: Path) -> ProjectSummary:
     walk = walk_project(project_dir)
     rel_path = str(project_dir.relative_to(ROOT_DIR))
     tech_tags = infer_tech_tags(project_dir)
-    git_dirty = check_git_dirty(project_dir)
+    uncommitted_count = git_uncommitted_count(project_dir) if has_git else 0
+    git_dirty = uncommitted_count > 0
     last_commit_epoch = git_last_commit_epoch(project_dir) if has_git else None
     first_commit_epoch = git_first_commit_epoch(project_dir) if has_git else None
     health_score, health_signals = compute_health_score(
         project_dir, has_readme=has_readme, git_dirty=git_dirty, has_git=has_git,
         last_commit_epoch=last_commit_epoch,
     )
-    return ProjectSummary(
+    summary = ProjectSummary(
         name=project_dir.name,
         path=rel_path,
         summary=infer_summary(project_dir),
@@ -2364,7 +2564,16 @@ def build_project(project_dir: Path) -> ProjectSummary:
         health_score=health_score,
         health_signals=health_signals,
         skipped_dirs=walk.skipped_dirs,
+        uncommitted_count=uncommitted_count,
+        unpushed_commits=git_unpushed_commits(project_dir) if has_git else None,
+        env_files=walk.env_files,
+        env_files_tracked=git_tracked_env_files(project_dir) if has_git else [],
+        has_tests=walk.has_tests,
+        has_ci=detect_ci(project_dir),
+        large_files=[LargeFile(path=p, bytes=b) for p, b in walk.large_files],
     )
+    summary.risk_flags = compute_risk_flags(summary)
+    return summary
 
 
 def build_project_quick(project_dir: Path) -> ProjectSummary:
@@ -2432,7 +2641,7 @@ def _build_projects() -> list[ProjectSummary]:
 SCAN_CACHE_DB = Path(os.environ.get("SCAN_CACHE_DB") or (BACKEND_DIR / ".scan_cache.sqlite3")).expanduser()
 SCAN_CACHE = ScanCache(SCAN_CACHE_DB)
 # Bump when the cached payload shape changes so old rows count as stale.
-SCAN_SCHEMA_VERSION = 1
+SCAN_SCHEMA_VERSION = 2
 # Git files whose mtimes move on commit, checkout, stage, fetch, or push.
 GIT_FINGERPRINT_FILES = ("HEAD", "index", "logs/HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD")
 _STALE_CHECK_JOB = "__stale_check__"
@@ -2471,7 +2680,7 @@ _scan_idle.set()
 
 
 def _config_signature() -> str:
-    relevant = {k: SCAN_CONFIG.get(k) for k in ("scan_skip_dirs", "max_read_bytes")}
+    relevant = {k: SCAN_CONFIG.get(k) for k in ("scan_skip_dirs", "max_read_bytes", "large_file_bytes")}
     return hashlib.sha1(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()[:10]
 
 
@@ -2555,7 +2764,10 @@ def scan_directory(project_dir: Path, force: bool = False) -> bool:
             return False
     started = time.monotonic()
     summary = build_project(project_dir)
-    issues = check_project_health(project_dir)
+    # Reuse the git facts build_project already gathered instead of re-running git.
+    issues = check_project_health(project_dir, include_git=False)
+    if summary.has_git_repo:
+        issues.extend(git_health_issues(summary.uncommitted_count, summary.unpushed_commits))
     summary.children = []
     SCAN_CACHE.put(
         str(project_dir),
@@ -2701,6 +2913,7 @@ def _summary_from_row(project_dir: Path, row) -> ProjectSummary:
         has_git=summary.has_git_repo,
         last_commit_epoch=summary.last_commit_epoch,
     )
+    summary.risk_flags = compute_risk_flags(summary)
     return summary
 
 

@@ -133,6 +133,27 @@ load, so results live in a SQLite cache (`backend/.scan_cache.sqlite3`, override
 `.git/objects`) are not walked, so project sizes exclude them; `max_read_bytes` caps
 how much of any file is read.
 
+## Needs Attention
+
+The first panel on the dashboard is a sortable table of named risk flags per project,
+computed by the full scan (so placeholders show as "scanning"):
+
+| Flag | Raised when | Severity |
+| --- | --- | --- |
+| Git | the project is not a git repo | high |
+| Uncommitted | `git status --porcelain` is non-empty | medium |
+| Unpushed | commits ahead of upstream, or no upstream at all | medium |
+| .env | a `.env` / `.env.*` file exists (high if committed to git; `.env.example` etc. ignored) | medium / high |
+| README | no README at the project root | medium |
+| Tests | no `tests/` dir or `test_*.py`, `*.test.js`, `*.spec.ts`, … file | low |
+| CI | no `.github/workflows/*.yml`, `.gitlab-ci.yml`, or other CI config | low |
+| Last commit | last commit older than `stale_commit_months` (default 6) | low |
+| Large files | any file of `large_file_bytes` (default 100 MB) or more | medium |
+
+Hover a cell for the detail (e.g. which `.env` files are committed). Flags are re-derived on
+every read from cached facts, so threshold changes need no rescan. The health score is still
+shown; hover it (in the table or on a card) to see its weighted components.
+
 ## API
 
 - `GET /api/health`: service health

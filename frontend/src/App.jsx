@@ -243,6 +243,178 @@ function FreshnessHeatmap({ leaves }) {
     );
 }
 
+// ── Needs-attention table (risk flags) ───────────────────────────────────────
+// One row per project, one column per named flag from the backend. Unlike the
+// health score these are concrete: "has a committed .env", "3 unpushed
+// commits". Every column sorts; the default puts the most severe rows first.
+const RISK_COLUMNS = [
+    { key: 'no_git', label: 'Git', summary: 'No git' },
+    { key: 'uncommitted', label: 'Uncommitted', summary: 'Uncommitted' },
+    { key: 'unpushed', label: 'Unpushed', summary: 'Unpushed' },
+    { key: 'env_file', label: '.env', summary: '.env' },
+    { key: 'no_readme', label: 'README', summary: 'No README' },
+    { key: 'no_tests', label: 'Tests', summary: 'No tests' },
+    { key: 'no_ci', label: 'CI', summary: 'No CI' },
+    { key: 'stale_commit', label: 'Last commit', summary: 'Stale' },
+    { key: 'large_file', label: 'Large files', summary: 'Large files' },
+];
+const RISK_SEVERITY_WEIGHT = { high: 100, medium: 10, low: 1 };
+
+// Short cell text for a raised flag; the full detail goes in the tooltip.
+function riskCellText(project, flag) {
+    switch (flag.key) {
+        case 'no_git': return 'none';
+        case 'uncommitted': return `${project.uncommitted_count}`;
+        case 'unpushed': return project.unpushed_commits ? `${project.unpushed_commits}` : 'no upstream';
+        case 'env_file': return (project.env_files_tracked || []).length > 0 ? 'committed' : 'present';
+        case 'no_readme': return 'missing';
+        case 'no_tests': return 'none';
+        case 'no_ci': return 'none';
+        case 'stale_commit': {
+            const days = ageInDays(project.last_commit_epoch);
+            return days === null ? 'old' : `${Math.round(days / 30.44)} mo`;
+        }
+        case 'large_file': return `${(project.large_files || []).length}`;
+        default: return 'yes';
+    }
+}
+
+function riskScore(project) {
+    return (project.risk_flags || []).reduce((sum, f) => sum + (RISK_SEVERITY_WEIGHT[f.severity] || 0), 0);
+}
+
+// Tooltip text listing the weighted signals behind a health score.
+function healthComponentsText(score, signals) {
+    const lines = (signals || []).map((s) => {
+        const pts = s.applicable ? `${Math.round(s.score * 100)}% × ${s.weight}` : 'n/a';
+        return `${s.label}: ${s.detail} (${pts})`;
+    });
+    return [`Health ${score}/100`, ...lines].join('\n');
+}
+
+function RiskTable({ leaves }) {
+    const [open, setOpen] = useState(true);
+    const [sort, setSort] = useState({ key: 'risk', dir: 'desc' });
+    const [onlyFlagged, setOnlyFlagged] = useState(true);
+
+    const scanned = useMemo(() => leaves.filter((p) => !p.scan_pending), [leaves]);
+    const pendingCount = leaves.length - scanned.length;
+    const flaggedCount = scanned.filter((p) => (p.risk_flags || []).length > 0).length;
+    const countsByKey = useMemo(() => {
+        const counts = {};
+        for (const p of scanned) for (const f of (p.risk_flags || [])) counts[f.key] = (counts[f.key] || 0) + 1;
+        return counts;
+    }, [scanned]);
+
+    const rows = useMemo(() => {
+        const list = (onlyFlagged ? scanned.filter((p) => (p.risk_flags || []).length > 0) : scanned)
+            .map((p) => ({ project: p, flags: Object.fromEntries((p.risk_flags || []).map((f) => [f.key, f])) }));
+        const value = (row) => {
+            if (sort.key === 'risk') return riskScore(row.project);
+            if (sort.key === 'name') return row.project.name.toLowerCase();
+            if (sort.key === 'health') return Number(row.project.health_score || 0);
+            const flag = row.flags[sort.key];
+            return flag ? RISK_SEVERITY_WEIGHT[flag.severity] || 1 : 0;
+        };
+        list.sort((a, b) => {
+            const va = value(a);
+            const vb = value(b);
+            let cmp = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+            if (sort.dir === 'desc') cmp = -cmp;
+            return cmp || a.project.name.localeCompare(b.project.name);
+        });
+        return list;
+    }, [scanned, onlyFlagged, sort]);
+
+    const toggleSort = (key) => {
+        setSort((prev) => (prev.key === key
+            ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' }
+            : { key, dir: key === 'name' ? 'asc' : 'desc' }));
+    };
+
+    const header = (key, label, title) => {
+        const active = sort.key === key;
+        return (
+            <th key={key} scope="col" aria-sort={active ? (sort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}>
+                <button type="button" className={`risk-sort${active ? ' risk-sort--active' : ''}`} onClick={() => toggleSort(key)} title={title}>
+                    {label}
+                    <span className="risk-sort-arrow" aria-hidden="true">{active ? (sort.dir === 'desc' ? '▾' : '▴') : ''}</span>
+                </button>
+            </th>
+        );
+    };
+
+    return (
+        <div className="freshness-heatmap risk-panel">
+            <button className="heatmap-toggle" type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+                <span className="heatmap-toggle-icon">{open ? '▾' : '▸'}</span>
+                <span className="heatmap-toggle-label">Needs Attention</span>
+                <span className="heatmap-toggle-meta">
+                    {flaggedCount > 0 && <span className="heatmap-pill heatmap-pill--stale">{flaggedCount} flagged</span>}
+                    {(countsByKey.env_file || 0) > 0 && <span className="heatmap-pill heatmap-pill--stale">{countsByKey.env_file} .env</span>}
+                    {pendingCount > 0 && <span className="heatmap-pill heatmap-pill--git">{pendingCount} scanning</span>}
+                </span>
+            </button>
+            {open && (
+                <div className="heatmap-body">
+                    <div className="risk-controls">
+                        <label className="risk-only-flagged">
+                            <input type="checkbox" checked={onlyFlagged} onChange={(e) => setOnlyFlagged(e.target.checked)} />
+                            Only projects with flags
+                        </label>
+                        <span className="risk-summary">
+                            {RISK_COLUMNS.filter((c) => countsByKey[c.key]).map((c) => `${c.summary}: ${countsByKey[c.key]}`).join(' · ') || 'No flags raised'}
+                        </span>
+                    </div>
+                    {rows.length === 0 ? (
+                        <p className="risk-empty">
+                            {scanned.length === 0 ? 'Waiting for the first scan to finish.' : 'Nothing needs attention.'}
+                        </p>
+                    ) : (
+                        <div className="risk-table-wrap">
+                            <table className="risk-table">
+                                <thead>
+                                    <tr>
+                                        {header('name', 'Project', 'Sort by name')}
+                                        {header('risk', 'Flags', 'Sort by severity (high counts most)')}
+                                        {RISK_COLUMNS.map((c) => header(c.key, c.label, `Sort by ${c.label} flag`))}
+                                        {header('health', 'Health', 'Sort by health score; hover a score for its parts')}
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.map(({ project, flags }) => (
+                                        <tr key={project.path}>
+                                            <th scope="row" className="risk-name" title={project.path}>{project.name}</th>
+                                            <td className="risk-count">{(project.risk_flags || []).length}</td>
+                                            {RISK_COLUMNS.map((c) => {
+                                                const flag = flags[c.key];
+                                                return flag ? (
+                                                    <td key={c.key} className={`risk-cell risk-cell--${flag.severity}`} title={flag.detail}>
+                                                        {riskCellText(project, flag)}
+                                                    </td>
+                                                ) : (
+                                                    <td key={c.key} className="risk-cell risk-cell--ok" aria-label="OK">✓</td>
+                                                );
+                                            })}
+                                            <td
+                                                className="risk-health"
+                                                title={healthComponentsText(project.health_score, project.health_signals)}
+                                                style={{ color: healthBand(project.health_score || 0).color }}
+                                            >
+                                                {project.health_score}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
 // ── Stack overlap matrix ─────────────────────────────────────────────────────
 function StackOverlapMatrix({ leaves, onCompare }) {
     const [open, setOpen] = useState(false);
@@ -1272,7 +1444,7 @@ function healthBand(score) {
 }
 
 // Coloured ring badge summarising a project's weighted 0–100 health score.
-// Click to reveal the per-signal breakdown behind the number.
+// Hover, focus, or tap to reveal the per-signal breakdown behind the number.
 function HealthRing({ score, signals }) {
     const [open, setOpen] = useState(false);
     const ref = useRef(null);
@@ -1296,13 +1468,20 @@ function HealthRing({ score, signals }) {
     const offset = circumference * (1 - value / 100);
 
     return (
-        <div className="health-ring-wrap" ref={ref}>
+        <div
+            className="health-ring-wrap"
+            ref={ref}
+            onMouseEnter={() => setOpen(true)}
+            onMouseLeave={() => setOpen(false)}
+        >
             <button
                 className={`health-ring health-ring--${band.className}`}
                 type="button"
-                onClick={() => setOpen((o) => !o)}
-                title={`Health score: ${value}/100`}
-                aria-label={`Health score ${value} of 100. Click for breakdown.`}
+                onClick={() => setOpen(true)}
+                onFocus={() => setOpen(true)}
+                onBlur={() => setOpen(false)}
+                title={healthComponentsText(value, signals)}
+                aria-label={`Health score ${value} of 100. Hover or focus for breakdown.`}
             >
                 <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
                     <circle className="health-ring-track" cx="18" cy="18" r={radius} />
@@ -1330,7 +1509,7 @@ function HealthRing({ score, signals }) {
                                 </span>
                                 <span className="health-signal-label">{s.label}</span>
                                 <span className="health-signal-detail">
-                                    {s.applicable ? s.detail : `${s.detail} (n/a)`}
+                                    {s.applicable ? `${s.detail} · ${Math.round(s.score * 100)}% of ${s.weight}` : `${s.detail} (n/a)`}
                                 </span>
                             </li>
                         ))}
@@ -3965,6 +4144,7 @@ function App() {
 
             {!error && !loading && (
                 <div className="dashboard-content">
+                    <RiskTable leaves={allLeaves} />
                     <FreshnessHeatmap leaves={allLeaves} />
                     <StackOverlapMatrix
                         leaves={allLeaves}

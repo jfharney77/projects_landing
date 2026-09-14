@@ -35,6 +35,12 @@
   "fingerprint_depth": 3,
   "_fingerprint_depth_help": "How many directory levels below each project the cheap staleness check inspects. Edits deeper than this are picked up by the Rescan buttons.",
 
+  "large_file_bytes": 100000000,
+  "_large_file_bytes_help": "Risk flag: files at least this many bytes (outside scan_skip_dirs) are listed under 'Large files'.",
+
+  "stale_commit_months": 6,
+  "_stale_commit_months_help": "Risk flag: a last commit older than this many months is flagged. 0 disables the flag.",
+
   "walk_skip_dirs": [],
   "_walk_skip_dirs_help": "Extra directory names to prune during deep tree walks (activity feed, file tree, manifest collection), added on top of the built-in defaults."
 }

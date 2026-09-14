@@ -2710,3 +2710,119 @@ h1 {
     border: 1px dashed var(--card-border);
     white-space: nowrap;
 }
+
+/* ── Needs-attention table (risk flags) ──────────────────────────────────── */
+.risk-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    margin-bottom: 0.6rem;
+    font-size: 0.82rem;
+    color: var(--muted);
+}
+
+.risk-only-flagged {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: pointer;
+}
+
+.risk-summary {
+    overflow-wrap: anywhere;
+}
+
+.risk-empty {
+    margin: 0.4rem 0;
+    color: var(--muted);
+    font-size: 0.85rem;
+}
+
+.risk-table-wrap {
+    overflow-x: auto;
+}
+
+.risk-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8rem;
+}
+
+.risk-table th,
+.risk-table td {
+    padding: 0.32rem 0.45rem;
+    text-align: center;
+    white-space: nowrap;
+    border-bottom: 1px solid rgba(48, 58, 103, 0.45);
+}
+
+.risk-table thead th {
+    position: sticky;
+    top: 0;
+    background: rgba(12, 16, 31, 0.95);
+}
+
+.risk-sort {
+    background: none;
+    border: none;
+    color: var(--muted);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 0;
+    display: inline-flex;
+    gap: 0.2rem;
+}
+
+.risk-sort:hover,
+.risk-sort--active {
+    color: var(--text);
+}
+
+.risk-sort-arrow {
+    display: inline-block;
+    width: 0.7em;
+}
+
+.risk-table .risk-name {
+    text-align: left;
+    font-weight: 600;
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.risk-count {
+    font-weight: 700;
+}
+
+.risk-cell {
+    cursor: help;
+    border-radius: 4px;
+}
+
+.risk-cell--ok {
+    color: rgba(174, 183, 223, 0.45);
+    cursor: default;
+}
+
+.risk-cell--high {
+    background: rgba(255, 99, 99, 0.2);
+    color: #ffb4b4;
+    font-weight: 700;
+}
+
+.risk-cell--medium {
+    background: rgba(240, 169, 64, 0.16);
+    color: #ffd699;
+}
+
+.risk-cell--low {
+    color: #cfd6f5;
+}
+
+.risk-health {
+    font-weight: 700;
+    cursor: help;
+}
