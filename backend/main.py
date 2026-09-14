@@ -238,27 +238,6 @@ class ActivityEvent(BaseModel):
     age_seconds: float    # how long ago, relative to scan time
 
 
-class CodeownersRule(BaseModel):
-    pattern: str          # path glob the rule applies to (e.g. '*', '/docs/')
-    owners: list[str]     # owners for that pattern (@user, @org/team, or email)
-
-
-class ProjectOwnership(BaseModel):
-    name: str
-    path: str                              # relative to ROOT_DIR
-    has_codeowners: bool = False
-    codeowners_path: str = ""              # location of the file, relative to project
-    codeowners_rules: list[CodeownersRule] = []
-    codeowners_owners: list[str] = []      # distinct owners parsed from CODEOWNERS
-    maintainers: list[str] = []            # manually assigned (persisted sidecar)
-    source: str = "none"                   # 'codeowners' | 'manual' | 'both' | 'none'
-
-
-class AssignMaintainersRequest(BaseModel):
-    project_path: str
-    maintainers: list[str] = []            # full replacement list for the project
-
-
 class LastSecondRunSummary(BaseModel):
     name: str
     path: str
@@ -357,7 +336,10 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in CORS_ORIGINS if o.strip()],
     allow_credentials=False,  # no cookies used; drop the spec-invalid flag
-    allow_methods=["GET", "POST"],
+    # Milestones and grouping rules also use PATCH / PUT / DELETE; leaving them
+    # out made the browser's preflight fail, so toggling or deleting a goal and
+    # editing/reordering/deleting a grouping rule silently did nothing.
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
 )
 
@@ -381,8 +363,8 @@ DEFAULT_SCAN_CONFIG = {
     # How many directory levels below a project the staleness fingerprint looks
     # at. Deeper edits are picked up by an explicit rescan.
     "fingerprint_depth": 3,
-    # Risk flags: files at least this big are flagged (default 100 MB) …
-    "large_file_bytes": 100_000_000,
+    # Risk flags: files at least this big are flagged (default 100 MiB) …
+    "large_file_bytes": 100 * 1024 * 1024,
     # … and a last commit older than this many months is flagged.
     "stale_commit_months": 6,
 }
