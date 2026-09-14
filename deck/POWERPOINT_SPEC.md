@@ -6,7 +6,7 @@ A spec for a slide deck that explains the Projects Landing project.
 ~8 slides / ~6 min. A short tour of the dashboard that catalogs the `fable5` workspace.
 
 ## Build notes
-16:9; **python-pptx** or hand-author. `slides2video` can narrate it. Source: `README.md`.
+16:9; **python-pptx** or hand-author. `slides2video` can narrate it. Source: `../README.md`. Build with `python deck/build_deck.py` (writes `deck/projects_landing_deck.pptx`).
 
 ## Slide outline
 1. **Title** — "Projects Landing — a live index of the fable5 workspace."

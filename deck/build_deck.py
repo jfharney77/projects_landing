@@ -6,6 +6,7 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
 from pptx.util import Inches, Pt
 import datetime
+from pathlib import Path
 
 # ── Palette ────────────────────────────────────────────────────────────────────
 BG_DARK      = RGBColor(0x0C, 0x10, 0x1F)   # near-black blue
@@ -570,6 +571,7 @@ slide_number(s8, 8)
 
 
 # ── Save ───────────────────────────────────────────────────────────────────────
-OUT = "projects_landing_deck.pptx"
+# Written next to this script (deck/), whatever the current directory is.
+OUT = str(Path(__file__).resolve().parent / "projects_landing_deck.pptx")
 prs.save(OUT)
 print(f"Saved: {OUT}")

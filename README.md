@@ -1,20 +1,18 @@
 # Projects Landing
 
-Dashboard that lists the top-level project directories of a workspace folder (by default,
-the folder that contains this repo).
+Dashboard for a workspace folder full of projects (by default, the folder that contains
+this repo). It lists every top-level project, flags what needs attention (no git, committed
+`.env`, unpushed work, missing README/tests/CI, stale or huge files), and adds search,
+grouping, goals and quick-start controls on top.
 
-## Quick Directory Summary
+## Repo layout
 
-This directory contains a small full-stack app:
-
-- `backend/`: FastAPI API that scans the top-level folders of the projects root (see below), generates a summary for each project, and reports whether each project has its own git repo.
-- `frontend/`: React + Vite UI that calls the backend and renders project cards.
-- `README.md`: setup, run instructions, and API notes.
-
-## Structure
-
-- `backend/`: FastAPI service exposing project metadata.
-- `frontend/`: React + Vite UI for browsing project summaries.
+- `backend/`: FastAPI service (`main.py`) plus the SQLite scan cache (`scan_cache.py`),
+  `scan_config.json`, and tests (`test_*.py`, fixture workspace in `tests/fixtures/`).
+- `frontend/`: React + Vite single-page UI (`src/App.jsx`).
+- `scripts/`: start/stop helpers for both services.
+- `deck/`: slide deck spec, generator (`python deck/build_deck.py`) and the built `.pptx`.
+- `ROADMAP.md`: open work, triaged. `CHANGELOG.md`: what has shipped.
 
 ## Projects root
 
@@ -72,12 +70,52 @@ export VITE_API_BASE="http://localhost:8000"
 npm run dev
 ```
 
-## What You Should See
+## Features
 
-- A dashboard with all top-level folders in the projects root.
-- A summary for each project.
-- A git status badge (`Git Repo` or `No Repo`).
-- Special summary behavior for `last_second_usage` describing its cron-style token-expiry idea execution purpose.
+- **Needs Attention table**: sortable risk flags per project (see below).
+- **Project cards**: summary (from the README), git badges, health badges and score, size /
+  file count / last change, tech tags, and actions (Repo, README, Open App, Compare, Rescan,
+  Notes, Goals).
+- **Search and filters**: name/summary filter plus README content search (all terms must
+  match), repo and stack filters, sort by newest / oldest / name / health, saved in the browser.
+- **Grouping**: by folder (`mockups/`, `tutorials/` expand into child cards) or by custom rules
+  (tech tag, name, path, regex) stored in `backend/grouping_rules.json`.
+- **Panels**: freshness heatmap and age-vs-activity scatter, stack overlap matrix,
+  cross-project dependency graph, milestone roll-up.
+- **Pages**: `#activity` (recent file changes, live), `#compare` (two projects side by side),
+  `#runs` (`last_second_usage` run history).
+- **Export**: dashboard snapshot as Markdown or JSON. Keyboard shortcuts (`?` lists them).
+- **Per-project notes**: free text kept in the browser's localStorage only.
+- **Workspace notes**: if the workspace root has `SUMMARY.md` / `FRONT_END.md` with a
+  `## <project>` section, the card gets a Notes reader for it.
+
+### Milestones (goals)
+
+Each card has a **Goals** button: add goals with an optional `YYYY-MM-DD` due date, tick them
+off, delete them. The button shows `done/total` and a ⚠ with an overdue style when a goal is past due; the
+**Milestone Tracker** panel rolls up progress across projects (it loads when opened and does
+not live-refresh; see ROADMAP). Goals are stored in `backend/milestones.json` (git-ignored,
+written atomically under a lock).
+
+API: `GET /api/milestones[?project_path=]`, `GET /api/milestones/progress`,
+`POST /api/milestones`, `PATCH /api/milestones/{id}` (title, due_date, done),
+`DELETE /api/milestones/{id}`. Tests: `backend/test_milestones.py`.
+
+### Quick-start and stop-service
+
+Cards for Python/FastAPI and Node/React projects get **Backend** / **Frontend** buttons. Start
+runs the project's `scripts/run_<service>.sh` (or `run_<service>.sh` / `start.sh`), falling
+back to creating a venv + `uvicorn main:app` in `backend/` or `npm install` + `npm run dev` in
+`frontend/`. The button polls the project's known port (from `BACKEND_PORTS` /
+`FRONTEND_PORTS` in `main.py`) to show whether it is running.
+
+**Stop** appears only for services this dashboard started: it sends `SIGTERM` to the process
+group recorded at launch. Services started elsewhere are left alone. Limits, tracked in
+ROADMAP item 1: the registry is in memory, so after a backend restart Stop no longer knows
+earlier launches, and the pgid is not re-verified before signalling.
+
+API: `POST /api/run-service`, `GET /api/service-status`, `POST /api/stop-service` (query
+params `project_path`, `service=backend|frontend`). Tests: `backend/test_stop_service.py`.
 
 ## Scripts
 
@@ -171,6 +209,18 @@ adversarial text, so everything read out of scanned files is treated as hostile:
 - `backend/test_untrusted_readme.py` runs all of this against `tests/fixtures/workspace/evil_readme`,
   whose README holds a `<script>` tag and an instruction-shaped string.
 
+## Tests
+
+```bash
+cd backend
+.venv/bin/pip install pytest   # not in requirements.txt
+.venv/bin/python -m pytest -q
+cd ../frontend && npm run build
+```
+
+The backend tests never scan the real workspace: they copy `backend/tests/fixtures/workspace`
+to a temp dir and use a temp scan cache. The risk-flag tests need `git` on `PATH`.
+
 ## API
 
 - `GET /api/health`: service health
@@ -185,3 +235,13 @@ adversarial text, so everything read out of scanned files is treated as hostile:
 - `POST /api/run-service?project_path=…&service=backend|frontend`: launch a project's dev service (quick-start buttons)
 - `GET /api/service-status?project_path=…&service=…`: live status of a service (running / configured port / whether this dashboard manages it)
 - `POST /api/stop-service?project_path=…&service=…`: stop a service this dashboard previously launched
+- `GET /api/activity`: recent file changes across projects
+- `GET /api/dep-graph`: cross-project reference graph
+- `GET /api/last-second-runs`: `last_second_usage` run summaries
+- `GET /api/workspace-docs`, `GET /api/workspace-docs/{project}`: SUMMARY.md / FRONT_END.md sections
+- `GET|POST /api/milestones`, `GET /api/milestones/progress`, `PATCH|DELETE /api/milestones/{id}`: goals
+- `GET|POST /api/grouping-rules`, `PATCH|DELETE /api/grouping-rules/{id}`, `PUT /api/grouping-rules/reorder`: custom groups
+- `POST /api/generate-readme`, `POST /api/save-readme`: draft a README with Claude (needs `ANTHROPIC_API_KEY`) and save it; no UI yet
+
+CORS allows the Vite dev origins (`localhost`/`127.0.0.1` on 5173 and 5177); set
+`CORS_ORIGINS` (comma-separated) to add others.
